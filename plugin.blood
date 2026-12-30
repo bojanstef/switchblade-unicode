@@ -1,0 +1,473 @@
+/// Switchblade WebAssembly plugin (`schema = 2`, `plugin_abi = 1`) for blazing-fast
+/// Unicode 17.0 fuzzy search, split-pane inspection, clipboard copy/paste, favorites, and inline lookup.
+namespace unicode_symbols
+
+priv const STORE_RECENTS_KEY: str = "recents_v1"
+priv const STORE_FAVORITES_KEY: str = "favorites_v1"
+priv const STORE_SCOPE_KEY: str = "common_only_v1"
+priv const MAX_RECENTS: u64 = 16
+priv const MAX_FAVORITES: u64 = 48
+priv const VIEW_RESULT_LIMIT: u64 = 28
+priv const INLINE_RESULT_LIMIT: u64 = 5
+
+pub struct State {
+    pub inline: bool = false
+    pub query: str = ""
+    pub selected_id: str = ""
+    pub common_only: bool = false
+    pub hits: Vec<SearchHit> = []
+    pub recents: Vec<u32> = []
+    pub favorites: Vec<u32> = []
+    pub error: str = ""
+}
+
+/// Parse a comma-separated list of decimal code points from `plugin.Store`.
+priv fn load_cp_list(key: str, max_len: u64) -> Vec<u32> needs { plugin.Store } {
+    let out: Vec<u32> = []
+    let raw = match try plugin.Store.get_text(key) {
+        .Ok(.Some(s)) => s,
+        _ => return out,
+    }
+    for part in std.text.split(raw, ",") {
+        let trimmed = std.text.trim(part)
+        if trimmed.is_empty() { continue }
+        if (try std.text.parse_u64(trimmed)).ok() is .Some(v) {
+            if v <= 0x10_ffff {
+                out.push(v.to_u32())
+                if out.len() >= max_len { break }
+            }
+        }
+    }
+    out
+}
+
+priv fn save_cp_list(key: str, cps: Vec<u32>) needs { plugin.Store } {
+    let buf = std.bytes.Bytes.with_capacity(cps.len() * 7)
+    for i in 0..cps.len() {
+        if i > 0 { buf.push_byte(',') }
+        buf.push_str("${cps[i]}")
+    }
+    let text = std.bytes.to_str(buf.view_of()) ?? ""
+    let _ = try plugin.Store.set_text(key, text)
+}
+
+priv fn load_common_only() -> bool needs { plugin.Store } {
+    match try plugin.Store.get_text(STORE_SCOPE_KEY) {
+        .Ok(.Some(s)) => std.text.trim(s) == "1",
+        _ => false,
+    }
+}
+
+priv fn save_common_only(val: bool) needs { plugin.Store } {
+    let _ = try plugin.Store.set_text(STORE_SCOPE_KEY, if val { "1" } else { "0" })
+}
+
+priv fn is_favorite_cp(favorites: Vec<u32>, cp: u32) -> bool {
+    for f in favorites {
+        if f == cp { return true }
+    }
+    false
+}
+
+priv fn record_recent(mut s: State, cp: u32) needs { plugin.Store } {
+    let next: Vec<u32> = Vec.with_capacity<u32>(MAX_RECENTS)
+    next.push(cp)
+    for prev in s.recents {
+        if prev != cp && next.len() < MAX_RECENTS {
+            next.push(prev)
+        }
+    }
+    s.recents = move next
+    save_cp_list(STORE_RECENTS_KEY, s.recents)
+}
+
+priv fn toggle_favorite(mut s: State, cp: u32) -> bool needs { plugin.Store } {
+    if is_favorite_cp(s.favorites, cp) {
+        let next: Vec<u32> = Vec.with_capacity<u32>(s.favorites.len())
+        for prev in s.favorites {
+            if prev != cp { next.push(prev) }
+        }
+        s.favorites = move next
+        save_cp_list(STORE_FAVORITES_KEY, s.favorites)
+        return false
+    }
+    let next: Vec<u32> = Vec.with_capacity<u32>(MAX_FAVORITES)
+    next.push(cp)
+    for prev in s.favorites {
+        if prev != cp && next.len() < MAX_FAVORITES {
+            next.push(prev)
+        }
+    }
+    s.favorites = move next
+    save_cp_list(STORE_FAVORITES_KEY, s.favorites)
+    true
+}
+
+/// Parse an explicit inline Root query trigger:
+/// - `u <query>`, `uni <query>`, `sym <query>`
+/// - `U+<hex>` / `u+<hex>`
+/// - `&<entity>;`
+priv fn extract_inline_query(raw: str) -> Option<str> {
+    let trimmed = std.text.trim(raw)
+    if trimmed.len() < 3 { return .None }
+    let b0 = trimmed.byte(0)
+    let b1 = trimmed.byte(1)
+
+    // Explicit `U+2192` or `u+2192`
+    if (b0 == 'U' || b0 == 'u') && b1 == '+' {
+        return .Some(trimmed.clone())
+    }
+    // Explicit `&rarr;`
+    if b0 == '&' && trimmed.byte(trimmed.len() - 1) == ';' {
+        return .Some(trimmed.clone())
+    }
+    // Explicit prefix `u <q>`, `uni <q>`, `sym <q>`
+    let low = std.text.ascii_lower_str(trimmed)
+    if low.starts_with("u ") {
+        let rest = std.text.trim(trimmed[2..trimmed.len()])
+        if !rest.is_empty() { return .Some(rest.clone()) }
+    } else if low.starts_with("uni ") {
+        let rest = std.text.trim(trimmed[4..trimmed.len()])
+        if !rest.is_empty() { return .Some(rest.clone()) }
+    } else if low.starts_with("sym ") {
+        let rest = std.text.trim(trimmed[4..trimmed.len()])
+        if !rest.is_empty() { return .Some(rest.clone()) }
+    }
+    .None
+}
+
+priv fn run_query(mut s: State, query: str, reset_selection: bool) {
+    s.query = std.text.trim(query).clone()
+    if reset_selection { s.selected_id = "" }
+    s.error = ""
+    if s.inline {
+        if extract_inline_query(s.query) is .Some(inner) {
+            s.hits = search_unicode(inner, INLINE_RESULT_LIMIT, s.common_only, s.favorites, s.recents)
+        } else {
+            s.hits = []
+        }
+        return
+    }
+    if s.query.is_empty() {
+        s.hits = []
+    } else {
+        s.hits = search_unicode(s.query, VIEW_RESULT_LIMIT, s.common_only, s.favorites, s.recents)
+    }
+}
+
+priv fn parse_item_idx(item_id: str) -> Option<u64> {
+    let trimmed = std.text.trim(item_id)
+    if trimmed.is_empty() { return .None }
+    if (try std.text.parse_u64(trimmed)).ok() is .Some(idx) {
+        if idx < CHAR_COUNT { return .Some(idx) }
+    }
+    .None
+}
+
+pub fn init(ctx: plugin.InitContext) -> State needs { plugin.Store } {
+    let is_inline = match ctx.trigger { .Inline { .. } => true, _ => false }
+    let init_arg = match ctx.trigger { .Command { arg, .. } => arg.clone(), _ => "" }
+    let st = State {
+        inline: is_inline,
+        common_only: load_common_only(),
+        recents: load_cp_list(STORE_RECENTS_KEY, MAX_RECENTS),
+        favorites: load_cp_list(STORE_FAVORITES_KEY, MAX_FAVORITES),
+    }
+    if !init_arg.is_empty() {
+        run_query(mut st, init_arg, true)
+    }
+    st
+}
+
+pub fn on(mut s: State, ev: plugin.Event) needs { plugin.Clipboard, plugin.Store, plugin.Notify } {
+    match ev {
+        .Query { text, composing } => {
+            if !composing {
+                run_query(mut s, text, true)
+            }
+        }
+        .Select { id } => {
+            s.selected_id = id.clone()
+        }
+        .Action { id, item_id } => {
+            if id == "toggle_scope" {
+                s.common_only = !s.common_only
+                save_common_only(s.common_only)
+                let label = if s.common_only { "Common Symbols (5,811)" } else { "All Unicode 17 (40,510)" }
+                plugin.Notify.toast("Scope: $label")
+                let cur_q = s.query.clone()
+                run_query(mut s, cur_q, false)
+                return
+            }
+            if id == "clear_recents" {
+                s.recents = []
+                save_cp_list(STORE_RECENTS_KEY, s.recents)
+                plugin.Notify.toast("Cleared recently used symbols")
+                return
+            }
+            let effective_id = if item_id.is_empty() { s.selected_id.clone() } else { item_id.clone() }
+            let idx = parse_item_idx(effective_id) ?? return
+            let cp = char_cp(idx)
+            let glyph = char_glyph(idx)
+            let disp = char_display_glyph(idx)
+            let cp_str = format_codepoint(cp)
+
+            if id == "paste" {
+                match try plugin.Clipboard.paste(glyph) {
+                    .Ok(_) => {
+                        record_recent(mut s, cp)
+                        plugin.Notify.toast("Pasted $disp ($cp_str)")
+                        s.error = ""
+                    }
+                    .Err(err) => s.error = err.message("Failed to paste symbol"),
+                }
+            } else if id == "copy" {
+                match try plugin.Clipboard.copy(glyph) {
+                    .Ok(_) => {
+                        record_recent(mut s, cp)
+                        plugin.Notify.toast("Copied $disp ($cp_str)")
+                        s.error = ""
+                    }
+                    .Err(err) => s.error = err.message("Failed to copy symbol"),
+                }
+            } else if id == "copy_cp" {
+                match try plugin.Clipboard.copy(cp_str) {
+                    .Ok(_) => plugin.Notify.toast("Copied $cp_str"),
+                    .Err(err) => s.error = err.message("Failed to copy code point"),
+                }
+            } else if id == "copy_html" {
+                let html = format_html_primary(idx)
+                match try plugin.Clipboard.copy(html) {
+                    .Ok(_) => plugin.Notify.toast("Copied $html"),
+                    .Err(err) => s.error = err.message("Failed to copy HTML entity"),
+                }
+            } else if id == "copy_utf16" {
+                let esc = format_utf16_escape(cp)
+                match try plugin.Clipboard.copy(esc) {
+                    .Ok(_) => plugin.Notify.toast("Copied $esc"),
+                    .Err(err) => s.error = err.message("Failed to copy UTF-16 escape"),
+                }
+            } else if id == "copy_css" {
+                let css = format_css_escape(cp)
+                match try plugin.Clipboard.copy(css) {
+                    .Ok(_) => plugin.Notify.toast("Copied $css"),
+                    .Err(err) => s.error = err.message("Failed to copy CSS escape"),
+                }
+            } else if id == "copy_utf8" {
+                let u8hex = format_utf8_hex(cp)
+                match try plugin.Clipboard.copy(u8hex) {
+                    .Ok(_) => plugin.Notify.toast("Copied UTF-8: $u8hex"),
+                    .Err(err) => s.error = err.message("Failed to copy UTF-8 hex"),
+                }
+            } else if id == "copy_name" {
+                let name = char_upper_name(idx)
+                match try plugin.Clipboard.copy(name) {
+                    .Ok(_) => plugin.Notify.toast("Copied name"),
+                    .Err(err) => s.error = err.message("Failed to copy character name"),
+                }
+            } else if id == "toggle_fav" {
+                let pinned = toggle_favorite(mut s, cp)
+                if pinned {
+                    plugin.Notify.toast("Pinned $disp ($cp_str)")
+                } else {
+                    plugin.Notify.toast("Unpinned $disp ($cp_str)")
+                }
+                if !s.query.is_empty() {
+                    let cur_q = s.query.clone()
+                    run_query(mut s, cur_q, false)
+                }
+            }
+        }
+        .Refresh { .. } => {
+            let cur_q = s.query.clone()
+            run_query(mut s, cur_q, false)
+        }
+        _ => (),
+    }
+}
+
+priv fn make_selected_actions(idx: u64, is_fav: bool) -> Vec<plugin.Action> {
+    let cp = char_cp(idx)
+    let cp_str = format_codepoint(cp)
+    let html_str = format_html_primary(idx)
+    let pin_label = if is_fav { "Unpin Favorite" } else { "Pin Favorite" }
+    let pin_icon = if is_fav { "pin.slash" } else { "pin" }
+    [
+        plugin.action("paste", "Paste Character", icon: "doc.on.clipboard"),
+        plugin.action("copy", "Copy Character", icon: "doc.on.doc", shortcut: "primary+c"),
+        plugin.action("copy_cp", "Copy Code Point ($cp_str)", icon: "number", shortcut: "primary+shift+c"),
+        plugin.action("copy_html", "Copy HTML ($html_str)", icon: "chevron.left.forwardslash.chevron.right", shortcut: "primary+shift+h"),
+        plugin.action("copy_utf16", "Copy UTF-16 Escape", icon: "curlybraces", shortcut: "primary+shift+u"),
+        plugin.action("copy_css", "Copy CSS Escape", icon: "textformat"),
+        plugin.action("copy_utf8", "Copy UTF-8 Hex", icon: "cpu"),
+        plugin.action("copy_name", "Copy Official Name", icon: "doc.text"),
+        plugin.action("toggle_fav", pin_label, icon: pin_icon, shortcut: "primary+p"),
+    ]
+}
+
+priv fn make_list_item(idx: u64, favorites: Vec<u32>, is_selected: bool, is_inline: bool) -> plugin.ListItem {
+    let cp = char_cp(idx)
+    let bi = char_block_idx(idx)
+    let disp = char_display_glyph(idx)
+    let title_name = char_title_name(idx)
+    let cp_str = format_codepoint(cp)
+    let is_fav = is_favorite_cp(favorites, cp)
+    let (icon, tint) = block_icon_and_tint(bi)
+    let named_html = lookup_html_entity(idx)
+    let acc = named_html
+    let sub_prefix = if is_fav && !is_inline { "★ " } else { "" }
+    let subtitle = "$sub_prefix$cp_str · ${block_name(bi)}"
+
+    if is_inline {
+        return plugin.item(
+            "$idx",
+            "$disp  $title_name",
+            subtitle: subtitle,
+            icon: icon,
+            tint: tint,
+            accessory: acc,
+            actions: [
+                plugin.action("paste", "Paste Character", icon: "doc.on.clipboard"),
+                plugin.action("copy", "Copy Character", icon: "doc.on.doc", shortcut: "primary+c"),
+                plugin.action("copy_cp", "Copy Code Point ($cp_str)", icon: "number"),
+                plugin.action("copy_html", "Copy HTML (${format_html_primary(idx)})", icon: "chevron.left.forwardslash.chevron.right"),
+            ],
+        )
+    }
+
+    // Only populate the heavy split-pane detail Markdown, metadata rows, and full action menu
+    // for the currently selected row (Switchblade sends Event.Select on every cursor step).
+    if is_selected {
+        plugin.item(
+            "$idx",
+            "$disp  $title_name",
+            subtitle: subtitle,
+            icon: icon,
+            tint: tint,
+            accessory: acc,
+            detail: build_detail_md(idx),
+            metadata: build_metadata(idx, is_fav),
+            actions: make_selected_actions(idx, is_fav),
+        )
+    } else {
+        plugin.item(
+            "$idx",
+            "$disp  $title_name",
+            subtitle: subtitle,
+            icon: icon,
+            tint: tint,
+            accessory: acc,
+            actions: [
+                plugin.action("paste", "Paste Character", icon: "doc.on.clipboard"),
+            ],
+        )
+    }
+}
+
+/// Resolve which displayed `char_idx` currently owns the split detail pane (explicit selection or first row).
+priv fn resolve_active_idx(s: State, displayed: Vec<u64>) -> Option<u64> {
+    if displayed.is_empty() { return .None }
+    if parse_item_idx(s.selected_id) is .Some(want) {
+        for idx in displayed {
+            if idx == want { return .Some(want) }
+        }
+    }
+    .Some(displayed[0])
+}
+
+pub fn draw(s: State) -> plugin.View {
+    if s.inline {
+        if s.hits.is_empty() { return plugin.inline([]) }
+        let items: Vec<plugin.ListItem> = Vec.with_capacity<plugin.ListItem>(s.hits.len())
+        for h in s.hits {
+            items.push(make_list_item(h.idx, s.favorites, false, true))
+        }
+        return plugin.inline(items)
+    }
+
+    let scope_tag = if s.common_only { "Common · 5,811" } else { "Unicode 17 · 40,510" }
+    let view_actions: Vec<plugin.Action> = [
+        plugin.action(
+            "toggle_scope",
+            if s.common_only { "Switch to All Unicode 17 (40,510)" } else { "Switch to Common Symbols (5,811)" },
+            icon: "slider.horizontal.3",
+            shortcut: "primary+d",
+        ),
+    ]
+    if !s.recents.is_empty() {
+        view_actions.push(plugin.action("clear_recents", "Clear Recently Used", icon: "trash", destructive: true, confirm: "Clear your recently used Unicode symbols?"))
+    }
+
+    let sections: Vec<plugin.Section> = []
+    if !s.query.is_empty() {
+        if !s.hits.is_empty() {
+            let ids: Vec<u64> = Vec.with_capacity<u64>(s.hits.len())
+            for h in s.hits { ids.push(h.idx) }
+            let active = resolve_active_idx(s, ids)
+            let items: Vec<plugin.ListItem> = Vec.with_capacity<plugin.ListItem>(ids.len())
+            for idx in ids {
+                items.push(make_list_item(idx, s.favorites, active == .Some(idx), false))
+            }
+            sections.push(plugin.section("Matches (${items.len()}) · $scope_tag", items))
+        }
+    } else {
+        // Collect indices for all three empty-query sections first so we know which row is active.
+        let fav_ids: Vec<u64> = []
+        for cp in s.favorites {
+            if find_char_by_cp(cp) is .Some(idx) { fav_ids.push(idx) }
+        }
+        let rec_ids: Vec<u64> = []
+        for cp in s.recents {
+            if is_favorite_cp(s.favorites, cp) { continue }
+            if find_char_by_cp(cp) is .Some(idx) { rec_ids.push(idx) }
+        }
+        let pop_ids: Vec<u64> = []
+        for i in 0..POPULAR_COUNT {
+            if pop_ids.len() >= 24 { break }
+            let idx = POPULAR_INDICES[i].to_u64()
+            let cp = char_cp(idx)
+            if is_favorite_cp(s.favorites, cp) { continue }
+            let in_rec = false
+            for r in s.recents {
+                if r == cp { in_rec = true; break }
+            }
+            if !in_rec { pop_ids.push(idx) }
+        }
+
+        let all_ids: Vec<u64> = Vec.with_capacity<u64>(fav_ids.len() + rec_ids.len() + pop_ids.len())
+        for x in fav_ids { all_ids.push(x) }
+        for x in rec_ids { all_ids.push(x) }
+        for x in pop_ids { all_ids.push(x) }
+        let active = resolve_active_idx(s, all_ids)
+
+        if !fav_ids.is_empty() {
+            let fav_items: Vec<plugin.ListItem> = Vec.with_capacity<plugin.ListItem>(fav_ids.len())
+            for idx in fav_ids { fav_items.push(make_list_item(idx, s.favorites, active == .Some(idx), false)) }
+            sections.push(plugin.section("Pinned Favorites", fav_items))
+        }
+        if !rec_ids.is_empty() {
+            let rec_items: Vec<plugin.ListItem> = Vec.with_capacity<plugin.ListItem>(rec_ids.len())
+            for idx in rec_ids { rec_items.push(make_list_item(idx, s.favorites, active == .Some(idx), false)) }
+            sections.push(plugin.section("Recently Used", rec_items))
+        }
+        if !pop_ids.is_empty() {
+            let pop_items: Vec<plugin.ListItem> = Vec.with_capacity<plugin.ListItem>(pop_ids.len())
+            for idx in pop_ids { pop_items.push(make_list_item(idx, s.favorites, active == .Some(idx), false)) }
+            sections.push(plugin.section("Popular Symbols · $scope_tag", pop_items))
+        }
+    }
+
+    plugin.list(
+        placeholder: "Search Unicode 17 (arrow, U+2192, &rarr;, ->)…",
+        filter: .Plugin,
+        error: s.error.clone(),
+        sections: sections,
+        empty: .Some(plugin.empty(
+            "No Unicode symbols found",
+            icon: "character.cursor.ibeam",
+            message: "Try a symbol name, fuzzy spelling, code point (U+2192), HTML entity (&rarr;), or shorthand (->).",
+        )),
+        detail: true,
+        actions: view_actions,
+    )
+}

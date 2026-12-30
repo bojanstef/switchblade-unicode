@@ -1,0 +1,1224 @@
+/// Zero-allocation static inverted-index + fuzzy/typo/compound/codepoint Unicode 17 search engine.
+namespace unicode_symbols
+
+priv const MAX_TOKENS: u64 = 6
+priv const MAX_PREFIX_WORDS: u64 = 18
+priv const MAX_FUZZY_WORDS: u64 = 8
+priv const MAX_POSTINGS_SINGLE: u64 = 150
+priv const MAX_POSTINGS_TOTAL: u64 = 200
+priv const MAX_POSTINGS_DRIVER: u64 = 320
+priv const MAX_POSTINGS_FUZZY_DRIVER: u64 = 140
+priv const MAX_BLOCK_PULL: u64 = 60
+priv const SEEN_CAP: u64 = 2048
+priv const SEEN_MASK: u64 = 2047
+
+@derive(Eq, Copy)
+pub struct SearchHit {
+    pub idx: u64
+    pub score: u64
+}
+
+@derive(Copy)
+priv struct WordCand {
+    word_idx: u64
+    score: u64
+}
+
+@derive(Copy)
+priv struct TokenSpan {
+    start: u64
+    len: u64
+    mask: u32
+}
+
+/// True when `x` has at most `limit` set bits (`limit` in 0..=2). Branchless, zero multiply.
+@budget(max_heap_allocs: 0)
+priv fn bits_at_most(x: u32, limit: u64) -> bool {
+    if x == 0u32 { return true }
+    if limit == 0 { return false }
+    let x1 = x & (x - 1u32)
+    if x1 == 0u32 { return true }
+    if limit == 1 { return false }
+    (x1 & (x1 - 1u32)) == 0u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn to_lower_ascii(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_ascii_alnum_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mask_bit(b: u8) -> u32 {
+    let low = to_lower_ascii(b)
+    if low >= 'a' && low <= 'z' { return 1u32 << (low - 'a').to_u32() }
+    if low >= '0' && low <= '9' { return 1u32 << (26u32 + ((low - '0').to_u32() % 6u32)) }
+    0u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ascii_mask32_slice(s: str, off: u64, len: u64) -> u32 {
+    let m: u32 = 0
+    for i in 0..len {
+        m = m | mask_bit(s.byte(off + i))
+    }
+    m
+}
+
+priv fn lowercase_ascii_str(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        buf.push_byte(to_lower_ascii(s.byte(i)))
+    }
+    std.bytes.to_str(buf.view_of()) ?? ""
+}
+
+/// Fixed-size open-addressed deduplication set (`2048` slots, 8 KiB).
+priv struct SeenSet {
+    slots: Vec<u32>
+}
+
+priv fn SeenSet.new() -> SeenSet {
+    SeenSet { slots: Vec.filled<u32>(SEEN_CAP, 0u32) }
+}
+
+/// Returns true if `idx` was newly inserted, false if already seen.
+@overflow(wrap)
+priv fn SeenSet.insert(mut s: SeenSet, idx: u64) -> bool {
+    let tag: u32 = (idx + 1).to_u32()
+    let h: u64 = ((idx * 2654435761) >> 21) & SEEN_MASK
+    for step in 0..48 {
+        let pos = (h + step) & SEEN_MASK
+        let cur = s.slots[pos]
+        if cur == tag { return false }
+        if cur == 0u32 {
+            s.slots[pos] = tag
+            return true
+        }
+    }
+    false
+}
+
+/// Insert `hit` into a fixed-size descending top-K list, updating existing entries if higher.
+priv fn topk_push(mut hits: Vec<SearchHit>, limit: u64, idx: u64, score: u64) {
+    if score == 0 || limit == 0 { return }
+    let n = hits.len()
+    for i in 0..n {
+        if hits[i].idx == idx {
+            if score <= hits[i].score { return }
+            hits[i] = SearchHit { idx, score }
+            let j = i
+            while j > 0 && (hits[j].score > hits[j - 1].score || (hits[j].score == hits[j - 1].score && hits[j].idx < hits[j - 1].idx)) {
+                let tmp = hits[j - 1]
+                hits[j - 1] = hits[j]
+                hits[j] = tmp
+                j -= 1
+            }
+            return
+        }
+    }
+    if n == limit {
+        let last = hits[n - 1]
+        if score < last.score || (score == last.score && idx > last.idx) { return }
+        hits[n - 1] = SearchHit { idx, score }
+        let j = n - 1
+        while j > 0 && (hits[j].score > hits[j - 1].score || (hits[j].score == hits[j - 1].score && hits[j].idx < hits[j - 1].idx)) {
+            let tmp = hits[j - 1]
+            hits[j - 1] = hits[j]
+            hits[j] = tmp
+            j -= 1
+        }
+    } else {
+        hits.push(SearchHit { idx, score })
+        let j = n
+        while j > 0 && (hits[j].score > hits[j - 1].score || (hits[j].score == hits[j - 1].score && hits[j].idx < hits[j - 1].idx)) {
+            let tmp = hits[j - 1]
+            hits[j - 1] = hits[j]
+            hits[j] = tmp
+            j -= 1
+        }
+    }
+}
+
+priv fn topk_word_push(mut out: Vec<WordCand>, limit: u64, word_idx: u64, score: u64) {
+    if score == 0 || limit == 0 { return }
+    let n = out.len()
+    if n == limit && score <= out[n - 1].score { return }
+    if n == limit {
+        out[n - 1] = WordCand { word_idx, score }
+    } else {
+        out.push(WordCand { word_idx, score })
+    }
+    let j = out.len() - 1
+    while j > 0 && out[j].score > out[j - 1].score {
+        let tmp = out[j - 1]
+        out[j - 1] = out[j]
+        out[j] = tmp
+        j -= 1
+    }
+}
+
+/// Lexicographic comparison of `WORD_BLOB[w_off..w_off+w_len]` against `q[q_off..q_off+q_len]`.
+@budget(max_heap_allocs: 0)
+priv fn cmp_word_slice(w_idx: u64, q: str, q_off: u64, q_len: u64) -> i32 {
+    let ws = WORD_OFF[w_idx].to_u64()
+    let we = WORD_OFF[w_idx + 1].to_u64()
+    let wl = we - ws
+    let mn = if wl < q_len { wl } else { q_len }
+    for i in 0..mn {
+        let wb = WORD_BLOB.byte(ws + i)
+        let qb = q.byte(q_off + i)
+        if wb < qb { return -1 }
+        if wb > qb { return 1 }
+    }
+    if wl < q_len { -1 } else if wl > q_len { 1 } else { 0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn word_starts_with(w_idx: u64, q: str, q_off: u64, q_len: u64) -> bool {
+    let ws = WORD_OFF[w_idx].to_u64()
+    let we = WORD_OFF[w_idx + 1].to_u64()
+    if we - ws < q_len { return false }
+    for i in 0..q_len {
+        if WORD_BLOB.byte(ws + i) != q.byte(q_off + i) { return false }
+    }
+    true
+}
+
+/// Binary search for the first word index `>= q[q_off..q_off+q_len]`.
+@budget(max_heap_allocs: 0)
+priv fn word_lower_bound(q: str, q_off: u64, q_len: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = WORD_COUNT
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if cmp_word_slice(mid, q, q_off, q_len) < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Tight subsequence score of `needle` inside `hay[h_off..h_off+h_len]` (0 if no match, else 60..1080).
+@budget(max_heap_allocs: 0)
+priv fn subseq_score(hay: str, h_off: u64, h_len: u64, needle: str, n_off: u64, n_len: u64) -> u64 {
+    if n_len == 0 || n_len > h_len { return 0 }
+    let ni: u64 = 0
+    let hi: u64 = 0
+    let first: u64 = 0
+    let last: u64 = 0
+    let consec: u64 = 0
+    let prev_hit: u64 = 999_999
+    while hi < h_len && ni < n_len {
+        if hay.byte(h_off + hi) == needle.byte(n_off + ni) {
+            if ni == 0 { first = hi }
+            if hi == prev_hit + 1 { consec += 1 }
+            prev_hit = hi
+            last = hi
+            ni += 1
+        }
+        hi += 1
+    }
+    if ni < n_len { return 0 }
+    let span = last - first + 1
+    let gaps = span - n_len
+    if gaps > n_len * 2 + 5 { return 0 }
+    let base: u64 = 700
+    let bonus: u64 = (if first == 0 { 160 } else { 0 }) + std.num.min(consec * 35, 220)
+    let pen: u64 = std.num.min(gaps * 50 + first * 16 + (h_len - n_len) * 6, 640)
+    if base + bonus > pen { base + bonus - pen } else { 60 }
+}
+
+/// Fast bounded Damerau-Levenshtein (OSA) distance with cutoff `max_ed` (1 or 2), zero heap allocs.
+@budget(max_heap_allocs: 0)
+priv fn damerau_bounded(
+    a: str, a_off: u64, a_len: u64,
+    b: str, b_off: u64, b_len: u64,
+    max_ed: u64,
+) -> u64 {
+    if a_len == 0 { return if b_len <= max_ed { b_len } else { max_ed + 1 } }
+    if b_len == 0 { return if a_len <= max_ed { a_len } else { max_ed + 1 } }
+    let diff = if a_len > b_len { a_len - b_len } else { b_len - a_len }
+    if diff > max_ed { return max_ed + 1 }
+    if a_len > 28 || b_len > 28 { return max_ed + 1 }
+
+    // Ultra-fast exact-1 linear path (zero DP table).
+    if max_ed == 1 {
+        let i: u64 = 0
+        let mn = if a_len < b_len { a_len } else { b_len }
+        while i < mn && a.byte(a_off + i) == b.byte(b_off + i) { i += 1 }
+        if i == a_len && i == b_len { return 0 }
+        if a_len == b_len {
+            let sub_ok = true
+            let k = i + 1
+            while k < a_len {
+                if a.byte(a_off + k) != b.byte(b_off + k) { sub_ok = false; break }
+                k += 1
+            }
+            if sub_ok { return 1 }
+            if i + 1 < a_len
+                && a.byte(a_off + i) == b.byte(b_off + i + 1)
+                && a.byte(a_off + i + 1) == b.byte(b_off + i)
+            {
+                let t = i + 2
+                let tr_ok = true
+                while t < a_len {
+                    if a.byte(a_off + t) != b.byte(b_off + t) { tr_ok = false; break }
+                    t += 1
+                }
+                if tr_ok { return 1 }
+            }
+            return 2
+        } else if a_len + 1 == b_len {
+            let k = i
+            while k < a_len {
+                if a.byte(a_off + k) != b.byte(b_off + k + 1) { return 2 }
+                k += 1
+            }
+            return 1
+        } else {
+            let k = i
+            while k < b_len {
+                if a.byte(a_off + k + 1) != b.byte(b_off + k) { return 2 }
+                k += 1
+            }
+            return 1
+        }
+    }
+
+    // Bounded OSA for max_ed == 2 using fixed stack rows.
+    let pprev: [u8; 32] = [0; 32]
+    let prev: [u8; 32] = [0; 32]
+    let curr: [u8; 32] = [0; 32]
+    for j in 0..b_len + 1 { prev[j] = j.to_u8() }
+    for i in 1..a_len + 1 {
+        curr[0] = i.to_u8()
+        let row_min: u8 = curr[0]
+        let ca = a.byte(a_off + i - 1)
+        for j in 1..b_len + 1 {
+            let cb = b.byte(b_off + j - 1)
+            let cost: u8 = if ca == cb { 0u8 } else { 1u8 }
+            let del = prev[j] + 1u8
+            let ins = curr[j - 1] + 1u8
+            let sub = prev[j - 1] + cost
+            let best = if del < ins { del } else { ins }
+            if sub < best { best = sub }
+            if i > 1 && j > 1
+                && ca == b.byte(b_off + j - 2)
+                && a.byte(a_off + i - 2) == cb
+            {
+                let tr = pprev[j - 2] + 1u8
+                if tr < best { best = tr }
+            }
+            curr[j] = best
+            if best < row_min { row_min = best }
+        }
+        if row_min.to_u64() > max_ed { return max_ed + 1 }
+        for j in 0..b_len + 1 {
+            pprev[j] = prev[j]
+            prev[j] = curr[j]
+        }
+    }
+    prev[b_len].to_u64()
+}
+
+/// Fast two-phase token scorer over `TEXT_BLOB[t_off..t_off+t_len]`.
+/// Phase 1 checks exact word & prefix in O(t_len).
+/// Phase 2 (substring, subsequence, Damerau-Levenshtein) ONLY runs when Phase 1 misses AND `allow_fuzzy` is true.
+@budget(max_heap_allocs: 0)
+priv fn score_token_in_blob(
+    t_off: u64,
+    t_len: u64,
+    is_name: bool,
+    q: str,
+    q_off: u64,
+    q_len: u64,
+    q_mask: u32,
+    allow_fuzzy: bool,
+) -> u64 {
+    if t_len == 0 || q_len == 0 { return 0 }
+    let q0 = q.byte(q_off)
+
+    // Phase 1: ultra-fast exact word & word-prefix scan.
+    let best: u64 = 0
+    let word_idx: u64 = 0
+    let i: u64 = 0
+    while i < t_len {
+        while i < t_len && !is_ascii_alnum_byte(TEXT_BLOB.byte(t_off + i)) { i += 1 }
+        if i >= t_len { break }
+        let ws = i
+        while i < t_len && is_ascii_alnum_byte(TEXT_BLOB.byte(t_off + i)) { i += 1 }
+        let wl = i - ws
+        if wl >= q_len && TEXT_BLOB.byte(t_off + ws) == q0 {
+            let pref = true
+            for k in 1..q_len {
+                if TEXT_BLOB.byte(t_off + ws + k) != q.byte(q_off + k) {
+                    pref = false
+                    break
+                }
+            }
+            if pref {
+                let sc: u64 = if wl == q_len {
+                    if is_name {
+                        if word_idx == 0 { 6600 } else { 6200 }
+                    } else {
+                        5800
+                    }
+                } else {
+                    let ratio_bonus = std.num.min((q_len * 1400) / wl, 1400)
+                    let base: u64 = if is_name {
+                        if word_idx == 0 { 3800 } else { 3600 }
+                    } else {
+                        3400
+                    }
+                    base + ratio_bonus
+                }
+                if sc > best { best = sc }
+                if best >= 6600 { return best }
+            }
+        }
+        word_idx += 1
+    }
+    if best > 0 { return best }
+    if !allow_fuzzy { return 0 }
+
+    // Phase 2: substring, tight subsequence, and Damerau-Levenshtein typo tolerance.
+    let i2: u64 = 0
+    while i2 < t_len {
+        while i2 < t_len && !is_ascii_alnum_byte(TEXT_BLOB.byte(t_off + i2)) { i2 += 1 }
+        if i2 >= t_len { break }
+        let ws = i2
+        while i2 < t_len && is_ascii_alnum_byte(TEXT_BLOB.byte(t_off + i2)) { i2 += 1 }
+        let wl = i2 - ws
+
+        // 2a. Contiguous substring inside word
+        if best < 2600 && q_len >= 3 && wl > q_len {
+            let limit_p = wl - q_len + 1
+            for p in 1..limit_p {
+                if TEXT_BLOB.byte(t_off + ws + p) == q0 {
+                    let ok = true
+                    for k in 1..q_len {
+                        if TEXT_BLOB.byte(t_off + ws + p + k) != q.byte(q_off + k) {
+                            ok = false
+                            break
+                        }
+                    }
+                    if ok {
+                        let sc: u64 = if is_name { 2500 - std.num.min(p * 40, 400) } else { 2100 }
+                        if sc > best { best = sc }
+                        break
+                    }
+                }
+            }
+        }
+
+        // 2b. Tight subsequence inside word (`rght` -> `right`, `arw` -> `arrow`)
+        if best < 2200 && q_len >= 3 && wl >= q_len && wl <= q_len + 7 {
+            let ss = subseq_score(TEXT_BLOB, t_off + ws, wl, q, q_off, q_len)
+            if ss > 0 {
+                let sc = (if is_name { 1250 } else { 1050 }) + ss
+                if sc > best { best = sc }
+            }
+        }
+
+        // 2c. Damerau-Levenshtein typo tolerance (`arow`, `arorw`, `infinty`, `chekc`)
+        if best < 1850 && q_len >= 4 {
+            let max_ed: u64 = if q_len >= 6 { 2 } else { 1 }
+            let diff = if wl > q_len { wl - q_len } else { q_len - wl }
+            if diff <= max_ed {
+                let wm = ascii_mask32_slice(TEXT_BLOB, t_off + ws, wl)
+                if bits_at_most(q_mask & ~wm, max_ed) && bits_at_most(wm & ~q_mask, max_ed) {
+                    let d = damerau_bounded(q, q_off, q_len, TEXT_BLOB, t_off + ws, wl, max_ed)
+                    if d <= max_ed {
+                        let sc: u64 = if d == 1 {
+                            if is_name { 1850 } else { 1600 }
+                        } else {
+                            if is_name { 950 } else { 800 }
+                        }
+                        if sc > best { best = sc }
+                    }
+                }
+            }
+        }
+    }
+
+    best
+}
+
+/// Score a token against a character's Unicode block name (`BLOCK_BLOB`).
+@budget(max_heap_allocs: 0)
+priv fn score_token_in_block(bi: u64, q: str, q_off: u64, q_len: u64) -> u64 {
+    if bi >= BLOCK_COUNT || q_len < 3 { return 0 }
+    let bs = BLOCK_OFF[bi].to_u64()
+    let be = BLOCK_OFF[bi + 1].to_u64()
+    let bl = be - bs
+    let q0 = q.byte(q_off)
+    let i: u64 = 0
+    while i < bl {
+        while i < bl && !is_ascii_alnum_byte(BLOCK_BLOB.byte(bs + i)) { i += 1 }
+        if i >= bl { break }
+        let ws = i
+        while i < bl && is_ascii_alnum_byte(BLOCK_BLOB.byte(bs + i)) { i += 1 }
+        let wl = i - ws
+        if wl >= q_len && to_lower_ascii(BLOCK_BLOB.byte(bs + ws)) == q0 {
+            let ok = true
+            for k in 1..q_len {
+                if to_lower_ascii(BLOCK_BLOB.byte(bs + ws + k)) != q.byte(q_off + k) {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                return if wl == q_len { 1500 } else { 1100 }
+            }
+        }
+    }
+    0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exact_slice_eq(blob: str, off: u64, len: u64, q: str) -> bool {
+    if len != q.len() { return false }
+    for i in 0..len {
+        if blob.byte(off + i) != q.byte(i) { return false }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slice_starts_with(blob: str, off: u64, len: u64, q: str) -> bool {
+    if len < q.len() { return false }
+    for i in 0..q.len() {
+        if blob.byte(off + i) != q.byte(i) { return false }
+    }
+    true
+}
+
+/// True if any `|`-delimited alias or old name in `extra` equals `q` exactly.
+@budget(max_heap_allocs: 0)
+priv fn has_exact_alias(idx: u64, q: str) -> bool {
+    let ex_len = char_extra_len(idx)
+    if ex_len == 0 || q.is_empty() { return false }
+    let start = char_text_off(idx) + char_name_len(idx)
+    let end = start + ex_len
+    let seg_start = start
+    let i = start
+    while i <= end {
+        if i == end || TEXT_BLOB.byte(i) == '|' {
+            if exact_slice_eq(TEXT_BLOB, seg_start, i - seg_start, q) { return true }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn bonus_for_personalization(idx: u64, favorites: Vec<u32>, recents: Vec<u32>) -> u64 {
+    if favorites.is_empty() && recents.is_empty() { return 0 }
+    let cp = char_cp(idx)
+    let bonus: u64 = 0
+    for f in favorites {
+        if f == cp { bonus += 1800; break }
+    }
+    for i in 0..recents.len() {
+        if recents[i] == cp {
+            let rec_b = if i < 12 { 1100 - i * 60 } else { 350 }
+            bonus += rec_b
+            break
+        }
+    }
+    bonus
+}
+
+@budget(max_heap_allocs: 0)
+priv fn static_quality_bonus(idx: u64) -> u64 {
+    let b: u64 = 0
+    if char_is_common(idx) { b += 4000 }
+    if char_is_popular(idx) { b += 3800 }
+    if char_has_html(idx) { b += 700 }
+    let nl = char_name_len(idx)
+    let len_pen = nl * 16
+    if 1000 > len_pen { b += 1000 - len_pen }
+    b
+}
+
+/// Full multi-token scorer for candidate `idx` with per-token fuzzy flags.
+priv fn score_candidate(
+    idx: u64,
+    q_low: str,
+    tokens: Vec<TokenSpan>,
+    tok_fuzzy: Vec<bool>,
+    require_all: bool,
+    favorites: Vec<u32>,
+    recents: Vec<u32>,
+) -> u64 {
+    let off = char_text_off(idx)
+    let nlen = char_name_len(idx)
+    let elen = char_extra_len(idx)
+    let bi = char_block_idx(idx)
+
+    let total: u64 = 0
+    let matched: u64 = 0
+
+    for ti in 0..tokens.len() {
+        let tok = tokens[ti]
+        let fz = if ti < tok_fuzzy.len() { tok_fuzzy[ti] } else { false }
+        let s_name = score_token_in_blob(off, nlen, true, q_low, tok.start, tok.len, tok.mask, fz)
+        let s_extra = if elen > 0 && s_name < 6200 {
+            score_token_in_blob(off + nlen, elen, false, q_low, tok.start, tok.len, tok.mask, fz)
+        } else {
+            0
+        }
+        let s_tok = if s_name >= s_extra { s_name } else { s_extra }
+        if s_tok == 0 {
+            s_tok = score_token_in_block(bi, q_low, tok.start, tok.len)
+        }
+        if s_tok == 0 {
+            if require_all { return 0 }
+        } else {
+            matched += 1
+            total += s_tok
+        }
+    }
+
+    if matched == 0 { return 0 }
+
+    if exact_slice_eq(TEXT_BLOB, off, nlen, q_low) {
+        total += 50_000
+    } else if has_exact_alias(idx, q_low) {
+        total += 42_000
+    } else if slice_starts_with(TEXT_BLOB, off, nlen, q_low) {
+        total += 800 + std.num.min((q_low.len() * 4000) / nlen, 4000)
+    }
+
+    if !require_all && matched == tokens.len() {
+        total += 12_000
+    }
+
+    total + static_quality_bonus(idx) + bonus_for_personalization(idx, favorites, recents)
+}
+
+/// Evaluate one vocabulary word `w` as a fuzzy/typo candidate.
+priv fn eval_fuzzy_word(
+    mut out: Vec<WordCand>,
+    w: u64,
+    q: str,
+    q_off: u64,
+    q_len: u64,
+    q_mask: u32,
+    max_ed: u64,
+    max_sub_len: u64,
+) {
+    let wm = WORD_MASK[w]
+    let miss_bits = q_mask & ~wm
+    if !bits_at_most(miss_bits, max_ed) { return }
+
+    let ws = WORD_OFF[w].to_u64()
+    let actual_wl = WORD_OFF[w + 1].to_u64() - ws
+    let sc: u64 = 0
+
+    if miss_bits == 0u32 && actual_wl >= q_len && actual_wl <= max_sub_len {
+        let ss = subseq_score(WORD_BLOB, ws, actual_wl, q, q_off, q_len)
+        if ss > 0 { sc = 1200 + ss }
+    }
+
+    if max_ed > 0 {
+        let diff = if actual_wl > q_len { actual_wl - q_len } else { q_len - actual_wl }
+        if diff <= max_ed && bits_at_most(wm & ~q_mask, max_ed) {
+            let d = damerau_bounded(q, q_off, q_len, WORD_BLOB, ws, actual_wl, max_ed)
+            if d <= max_ed {
+                let ed_sc: u64 = if d == 1 { 2400 } else { 1500 }
+                if ed_sc > sc { sc = ed_sc }
+            }
+        }
+    }
+
+    if sc > 0 {
+        if (WORD_FLAGS[w] & 0x80u8) != 0u8 { sc += 250 }
+        topk_word_push(mut out, MAX_FUZZY_WORDS, w, sc)
+    }
+}
+
+/// Two-tier fuzzy/typo vocabulary search:
+/// Tier 1 scans the ~1,750 Common Unicode words.
+/// Tier 2 only scans remaining rare vocabulary words when `allow_rare` is true and Tier 1 found < 3 matches.
+priv fn find_fuzzy_words(q: str, q_off: u64, q_len: u64, q_mask: u32, common_only: bool, allow_rare: bool) -> Vec<WordCand> {
+    let out: Vec<WordCand> = []
+    if q_len < 3 || q_len > 24 { return out }
+    let max_ed: u64 = if q_len >= 6 { 2 } else if q_len >= 4 { 1 } else { 0 }
+    let max_sub_len: u64 = q_len + 7
+
+    for ci in 0..COMMON_WORD_COUNT {
+        let w = COMMON_WORD_INDICES[ci].to_u64()
+        eval_fuzzy_word(mut out, w, q, q_off, q_len, q_mask, max_ed, max_sub_len)
+    }
+
+    if allow_rare && !common_only && out.len() < 3 {
+        for w in 0..WORD_COUNT {
+            let fl = WORD_FLAGS[w]
+            if (fl & 0x80u8) != 0u8 { continue }
+            let wl = (fl & 0x7fu8).to_u64()
+            if wl + max_ed < q_len || wl > max_sub_len { continue }
+            eval_fuzzy_word(mut out, w, q, q_off, q_len, q_mask, max_ed, max_sub_len)
+        }
+    }
+
+    out
+}
+
+/// Collect exact + prefix word indices for one token, sorted shortest-first (exact word first).
+priv fn collect_prefix_words(q: str, q_off: u64, q_len: u64, common_only: bool) -> (Vec<u64>, bool) {
+    let out: Vec<u64> = []
+    let has_exact = false
+    let lo = word_lower_bound(q, q_off, q_len)
+    let w = lo
+    while w < WORD_COUNT && out.len() < MAX_PREFIX_WORDS && word_starts_with(w, q, q_off, q_len) {
+        if !common_only || (WORD_FLAGS[w] & 0x80u8) != 0u8 {
+            if (WORD_OFF[w + 1] - WORD_OFF[w]).to_u64() == q_len { has_exact = true }
+            out.push(w)
+        }
+        w += 1
+    }
+    for i in 1..out.len() {
+        let cur = out[i]
+        let cur_len = WORD_OFF[cur + 1] - WORD_OFF[cur]
+        let j = i
+        while j > 0 && (WORD_OFF[out[j - 1] + 1] - WORD_OFF[out[j - 1]]) > cur_len {
+            out[j] = out[j - 1]
+            j -= 1
+        }
+        out[j] = cur
+    }
+    (out, has_exact)
+}
+
+priv fn estimate_postings(words: Vec<u64>) -> u64 {
+    let total: u64 = 0
+    for w in words {
+        total += (POST_OFF[w + 1] - POST_OFF[w]).to_u64()
+    }
+    total
+}
+
+priv fn find_matching_blocks(q: str, q_off: u64, q_len: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if q_len < 3 { return out }
+    for bi in 0..BLOCK_COUNT {
+        if score_token_in_block(bi, q, q_off, q_len) > 0 {
+            out.push(bi)
+            if out.len() >= 5 { break }
+        }
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn parse_hex_cp(s: str, start: u64, end: u64) -> Option<u32> {
+    if start >= end || end - start > 6 { return .None }
+    let acc: u32 = 0
+    for i in start..end {
+        let b = to_lower_ascii(s.byte(i))
+        let d: u32 = if b >= '0' && b <= '9' {
+            (b - '0').to_u32()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10).to_u32()
+        } else {
+            return .None
+        }
+        acc = (acc << 4) | d
+    }
+    if acc > 0x10_ffff { return .None }
+    .Some(acc)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn parse_dec_cp(s: str, start: u64, end: u64) -> Option<u32> {
+    if start >= end || end - start > 7 { return .None }
+    let acc: u32 = 0
+    for i in start..end {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10 + (b - '0').to_u32()
+        if acc > 0x10_ffff { return .None }
+    }
+    .Some(acc)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cmp_html_name(entry_idx: u64, q: str, q_off: u64, q_len: u64) -> i32 {
+    let packed = HTML_BY_NAME[entry_idx]
+    let off = (packed >> 12) & 0xf_ffff
+    let ln = packed & 0xfff
+    let mn = if ln < q_len { ln } else { q_len }
+    for i in 0..mn {
+        let hb = to_lower_ascii(HTML_BLOB.byte(off + i))
+        let qb = q.byte(q_off + i)
+        if hb < qb { return -1 }
+        if hb > qb { return 1 }
+    }
+    if ln < q_len { -1 } else if ln > q_len { 1 } else { 0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn html_name_starts_with(entry_idx: u64, q: str, q_off: u64, q_len: u64) -> bool {
+    let packed = HTML_BY_NAME[entry_idx]
+    let off = (packed >> 12) & 0xf_ffff
+    let ln = packed & 0xfff
+    if ln < q_len { return false }
+    for i in 0..q_len {
+        if to_lower_ascii(HTML_BLOB.byte(off + i)) != q.byte(q_off + i) { return false }
+    }
+    true
+}
+
+priv fn add_html_entity_hits(
+    mut hits: Vec<SearchHit>,
+    limit: u64,
+    q_low: str,
+    explicit_amp: bool,
+    common_only: bool,
+) -> bool {
+    let start: u64 = if !q_low.is_empty() && q_low.byte(0) == '&' { 1 } else { 0 }
+    let end: u64 = if q_low.len() > start && q_low.byte(q_low.len() - 1) == ';' { q_low.len() - 1 } else { q_low.len() }
+    if end <= start { return false }
+    let q_len = end - start
+    if !explicit_amp && q_len < 2 { return false }
+
+    let lo: u64 = 0
+    let hi: u64 = HTML_NAME_COUNT
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if cmp_html_name(mid, q_low, start, q_len) < 0 { lo = mid + 1 } else { hi = mid }
+    }
+
+    let i = lo
+    let added: u64 = 0
+    let exact_found = false
+    while i < HTML_NAME_COUNT && added < 16 && html_name_starts_with(i, q_low, start, q_len) {
+        let packed = HTML_BY_NAME[i]
+        let cidx = packed >> 32
+        let ln = packed & 0xfff
+        let is_exact = ln == q_len
+        if (is_exact || explicit_amp) && (!common_only || char_is_common(cidx)) {
+            if is_exact { exact_found = true }
+            let sc: u64 = if is_exact {
+                if explicit_amp { 180_000 } else { 95_000 }
+            } else {
+                45_000 - std.num.min((ln - q_len) * 200, 10_000)
+            }
+            topk_push(mut hits, limit, cidx, sc + static_quality_bonus(cidx))
+            added += 1
+        }
+        i += 1
+    }
+    exact_found
+}
+
+priv fn add_shorthand_hits(mut hits: Vec<SearchHit>, limit: u64, trimmed: str) -> bool {
+    let cps: Vec<u32> = match trimmed {
+        "->" => [0x2192, 0x279c, 0x27a1, 0x21a6],
+        "<-" => [0x2190, 0x21a9],
+        "<->" => [0x2194, 0x21d4],
+        "=>" => [0x21d2, 0x2192],
+        "<=" => [0x2264, 0x21d0],
+        ">=" => [0x2265],
+        "<=>" => [0x21d4, 0x2194],
+        "!=" | "/=" => [0x2260],
+        "~=" | "~~" => [0x2248, 0x2243, 0x2245],
+        "===" => [0x2261],
+        "+-" | "+/-" => [0x00b1],
+        "-+" => [0x2213],
+        "..." => [0x2026, 0x22ef],
+        "--" => [0x2013, 0x2014],
+        "---" => [0x2014, 0x2013],
+        "(c)" | "(C)" => [0x00a9],
+        "(r)" | "(R)" => [0x00ae],
+        "(tm)" | "(TM)" => [0x2122],
+        "|->" => [0x21a6],
+        "<<" => [0x00ab, 0x226a],
+        ">>" => [0x00bb, 0x226b],
+        ":=" => [0x2254],
+        "xx" | "*" => [0x00d7, 0x22c5, 0x2605],
+        "1/2" => [0x00bd],
+        "1/4" => [0x00bc],
+        "3/4" => [0x00be],
+        "1/3" => [0x2153],
+        "2/3" => [0x2154],
+        _ => [],
+    }
+    for i in 0..cps.len() {
+        if find_char_by_cp(cps[i]) is .Some(idx) {
+            topk_push(mut hits, limit, idx, 200_000 - i * 500)
+        }
+    }
+    !cps.is_empty()
+}
+
+/// Returns `(stop_immediately, numeric_hex_matched)`.
+priv fn add_codepoint_hits(mut hits: Vec<SearchHit>, limit: u64, q_low: str) -> (bool, bool) {
+    let n = q_low.len()
+    if n < 2 { return (false, false) }
+
+    if n >= 4 && q_low.byte(0) == '&' && q_low.byte(1) == '#' {
+        let end = if q_low.byte(n - 1) == ';' { n - 1 } else { n }
+        let cp_opt = if q_low.byte(2) == 'x' {
+            parse_hex_cp(q_low, 3, end)
+        } else {
+            parse_dec_cp(q_low, 2, end)
+        }
+        if cp_opt is .Some(cp) {
+            if find_char_by_cp(cp) is .Some(idx) {
+                topk_push(mut hits, limit, idx, 195_000)
+                return (true, true)
+            }
+        }
+        return (false, false)
+    }
+
+    if n >= 3 {
+        let b0 = q_low.byte(0)
+        let b1 = q_low.byte(1)
+        let explicit_prefix = (b0 == 'u' && b1 == '+')
+            || (b0 == '0' && b1 == 'x')
+            || (b0 == '\\' && b1 == 'u')
+        if explicit_prefix {
+            if parse_hex_cp(q_low, 2, n) is .Some(cp) {
+                if find_char_by_cp(cp) is .Some(idx) {
+                    topk_push(mut hits, limit, idx, 195_000)
+                    return (true, true)
+                }
+            }
+            return (false, false)
+        }
+    }
+
+    if n >= 2 && n <= 6 {
+        let has_digit = false
+        for i in 0..n {
+            let b = q_low.byte(i)
+            if b >= '0' && b <= '9' { has_digit = true; break }
+        }
+        if has_digit || n >= 4 {
+            if parse_hex_cp(q_low, 0, n) is .Some(cp) {
+                if find_char_by_cp(cp) is .Some(idx) {
+                    let sc: u64 = if has_digit { 130_000 } else { 22_000 }
+                    topk_push(mut hits, limit, idx, sc)
+                    return (false, has_digit)
+                }
+            }
+        }
+    }
+    (false, false)
+}
+
+priv fn tokenize_query(q_low: str) -> Vec<TokenSpan> {
+    let out: Vec<TokenSpan> = []
+    let n = q_low.len()
+    let i: u64 = 0
+    while i < n && out.len() < MAX_TOKENS {
+        while i < n && !is_ascii_alnum_byte(q_low.byte(i)) { i += 1 }
+        if i >= n { break }
+        let start = i
+        let mask: u32 = 0
+        while i < n && is_ascii_alnum_byte(q_low.byte(i)) {
+            mask = mask | mask_bit(q_low.byte(i))
+            i += 1
+        }
+        out.push(TokenSpan { start, len: i - start, mask })
+    }
+    out
+}
+
+/// Main search entry point. Strictly fuel-bounded and deterministic across all 40,510 Unicode 17 symbols.
+pub fn search_unicode(
+    raw_query: str,
+    limit: u64,
+    common_only: bool,
+    favorites: Vec<u32>,
+    recents: Vec<u32>,
+) -> Vec<SearchHit> {
+    let trimmed = std.text.trim(raw_query)
+    let hits: Vec<SearchHit> = []
+    if trimmed.is_empty() || limit == 0 { return hits }
+
+    // 1. Direct literal non-ASCII character lookup (`→`, `⌘`, `λ`, `😀`).
+    if trimmed.byte(0) >= 0x80 {
+        let dec = std.text.decode_char(trimmed, 0)
+        if dec.len == trimmed.len() {
+            if find_char_by_cp(dec.c) is .Some(idx) {
+                topk_push(mut hits, limit, idx, 200_000)
+                return hits
+            }
+        }
+    }
+
+    // 2. Single printable ASCII symbol literal (`@`, `#`, `~`, `^`, `$`).
+    if trimmed.len() == 1 && !is_ascii_alnum_byte(trimmed.byte(0)) {
+        if find_char_by_cp(trimmed.byte(0).to_u32()) is .Some(idx) {
+            topk_push(mut hits, limit, idx, 200_000)
+        }
+    }
+
+    // 3. Operator / punctuation shorthands (`->`, `!=`, `<=`, `---`, `(c)`, `...`).
+    let shorthand_hit = add_shorthand_hits(mut hits, limit, trimmed)
+    if shorthand_hit && !trimmed.starts_with("(") { return hits }
+
+    let q_low = lowercase_ascii_str(trimmed)
+
+    // 4. Explicit code point (`U+2192`, `0x2192`, `\u2192`, `&#8594;`) or bare hex.
+    let (explicit_cp, numeric_hex) = add_codepoint_hits(mut hits, limit, q_low)
+    if explicit_cp { return hits }
+
+    // 5. Named HTML entity lookup (`&rarr;`, `&mdash;`, or bare `rarr`).
+    let explicit_amp = q_low.byte(0) == '&'
+    let exact_html = add_html_entity_hits(mut hits, limit, q_low, explicit_amp, common_only)
+    if explicit_amp && !hits.is_empty() { return hits }
+
+    // 6. Tokenized inverted-index search.
+    let tokens = tokenize_query(q_low)
+    if tokens.is_empty() { return hits }
+
+    let tok_words: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(tokens.len())
+    let tok_counts: Vec<u64> = Vec.with_capacity<u64>(tokens.len())
+    let tok_fuzzy_used: Vec<bool> = Vec.with_capacity<bool>(tokens.len())
+    let tok_exact: Vec<bool> = Vec.with_capacity<bool>(tokens.len())
+
+    let rare_fuzzy_budget: u64 = if tokens.len() == 1 { 1 } else { 0 }
+    let fuzzy_tok_budget: u64 = 2
+    for ti in 0..tokens.len() {
+        let tok = tokens[ti]
+        let (words, has_exact) = collect_prefix_words(q_low, tok.start, tok.len, common_only)
+        let cnt = estimate_postings(words)
+        let used_fuzzy = false
+        // Expand with fuzzy/typo words ONLY when exact/prefix missed (at most 2 fuzzy tokens per query).
+        if fuzzy_tok_budget > 0 && tok.len >= 3 && !numeric_hex && !exact_html && (words.is_empty() || (!has_exact && cnt < 6 && tok.len >= 4)) {
+            fuzzy_tok_budget -= 1
+            let allow_rare = rare_fuzzy_budget > 0
+            if allow_rare { rare_fuzzy_budget -= 1 }
+            let fz = find_fuzzy_words(q_low, tok.start, tok.len, tok.mask, common_only, allow_rare)
+            for fw in fz {
+                let dup = false
+                for ex in words {
+                    if ex == fw.word_idx { dup = true; break }
+                }
+                if !dup {
+                    words.push(fw.word_idx)
+                    cnt += (POST_OFF[fw.word_idx + 1] - POST_OFF[fw.word_idx]).to_u64()
+                }
+            }
+            used_fuzzy = true
+        }
+        tok_words.push(move words)
+        tok_counts.push(cnt)
+        tok_fuzzy_used.push(used_fuzzy)
+        tok_exact.push(has_exact)
+    }
+
+    let seen = SeenSet.new()
+
+    if tokens.len() == 1 {
+        let tok = tokens[0]
+        let words = tok_words[0]
+        let scored: u64 = 0
+        for wi in 0..words.len() {
+            let w = words[wi]
+            let ps = POST_OFF[w].to_u64()
+            let pe = POST_OFF[w + 1].to_u64()
+            let per_word_cap: u64 = if wi == 0 { MAX_POSTINGS_SINGLE } else { 60 }
+            let taken: u64 = 0
+            let p = ps
+            while p < pe && taken < per_word_cap && scored < MAX_POSTINGS_TOTAL {
+                let cidx = POSTINGS[p].to_u64()
+                p += 1
+                if common_only && !char_is_common(cidx) { continue }
+                if !seen.insert(cidx) { continue }
+                let sc = score_candidate(cidx, q_low, tokens, tok_fuzzy_used, true, favorites, recents)
+                if sc > 0 { topk_push(mut hits, limit, cidx, sc) }
+                taken += 1
+                scored += 1
+            }
+            if scored >= MAX_POSTINGS_TOTAL { break }
+        }
+
+        // Pull matching Unicode block names (`braille`, `currency`, `greek`, `chess`) when hits aren't already saturated.
+        if hits.len() < limit && !numeric_hex {
+            let mblocks = find_matching_blocks(q_low, tok.start, tok.len)
+            for bi in mblocks {
+                let br = BLOCK_RANGE[bi]
+                let b_start = (br >> 16).to_u64()
+                let b_cnt = (br & 0xffff).to_u64()
+                let pull = std.num.min(b_cnt, MAX_BLOCK_PULL)
+                for k in 0..pull {
+                    let cidx = b_start + k
+                    if common_only && !char_is_common(cidx) { continue }
+                    if !seen.insert(cidx) { continue }
+                    let sc = score_candidate(cidx, q_low, tokens, [false], true, favorites, recents)
+                    if sc > 0 { topk_push(mut hits, limit, cidx, sc) }
+                }
+            }
+        }
+
+        // 7. Single-token 2-way compound split (`rightarrow`, `checkmark`, `leftarrow`, `emdash`).
+        // Only runs when no rich exact/prefix result set already matched.
+        if tok.len >= 4 && !numeric_hex && hits.len() < 4 {
+            let split_limit = tok.len - 2
+            let s_pos: u64 = 2
+            while s_pos <= split_limit {
+                let (l_words, _) = collect_prefix_words(q_low, tok.start, s_pos, common_only)
+                let (r_words, _) = collect_prefix_words(q_low, tok.start + s_pos, tok.len - s_pos, common_only)
+                if !l_words.is_empty() && !r_words.is_empty() {
+                    let split_toks: Vec<TokenSpan> = [
+                        TokenSpan { start: tok.start, len: s_pos, mask: ascii_mask32_slice(q_low, tok.start, s_pos) },
+                        TokenSpan { start: tok.start + s_pos, len: tok.len - s_pos, mask: ascii_mask32_slice(q_low, tok.start + s_pos, tok.len - s_pos) },
+                    ]
+                    let split_fz: Vec<bool> = [false, false]
+                    let l_cnt = estimate_postings(l_words)
+                    let r_cnt = estimate_postings(r_words)
+                    let driver = if l_cnt <= r_cnt { l_words } else { r_words }
+                    let both_mask = split_toks[0].mask | split_toks[1].mask
+                    let checked: u64 = 0
+                    for wi in 0..std.num.min(driver.len(), 4) {
+                        let w = driver[wi]
+                        let p = POST_OFF[w].to_u64()
+                        let pe = POST_OFF[w + 1].to_u64()
+                        while p < pe && checked < 160 {
+                            let cidx = POSTINGS[p].to_u64()
+                            p += 1
+                            if common_only && !char_is_common(cidx) { continue }
+                            if (both_mask & ~CHAR_MASK[cidx]) != 0u32 { continue }
+                            let sc = score_candidate(cidx, q_low, split_toks, split_fz, true, favorites, recents)
+                            if sc > 0 { topk_push(mut hits, limit, cidx, sc) }
+                            checked += 1
+                        }
+                    }
+                }
+                s_pos += 1
+            }
+        }
+
+        // 8. Ultra-fast bitmask-filtered cross-word subsequence fallback over Common symbols
+        // when exact/prefix missed and fuzzy/compound produced fewer than 4 hits (`dblarr`, `rgtarw`, `chkbox`).
+        if tok.len >= 4 && !numeric_hex && (hits.is_empty() || (tok_fuzzy_used[0] && hits.len() < 4)) {
+            let qm = tok.mask
+            let evals: u64 = 0
+            for ci in 0..COMMON_COUNT {
+                let cidx = COMMON_INDICES[ci].to_u64()
+                if (qm & ~CHAR_MASK[cidx]) != 0u32 { continue }
+                if !seen.insert(cidx) { continue }
+                evals += 1
+                let off = char_text_off(cidx)
+                let nlen = char_name_len(cidx)
+                let ss = subseq_score(TEXT_BLOB, off, nlen, q_low, tok.start, tok.len)
+                if ss > 0 {
+                    let sc = 900 + ss + static_quality_bonus(cidx) + bonus_for_personalization(cidx, favorites, recents)
+                    topk_push(mut hits, limit, cidx, sc)
+                }
+                if evals >= 260 { break }
+            }
+        }
+
+        return hits
+    }
+
+    // Multi-token path (`tokens.len() >= 2`): pick the rarest non-empty token as driver.
+    let driver_ti: u64 = 0
+    let best_cnt: u64 = 999_999_999
+    let combined_mask: u32 = 0
+    let any_fuzzy = false
+    for ti in 0..tokens.len() {
+        combined_mask = combined_mask | tokens[ti].mask
+        if tok_fuzzy_used[ti] { any_fuzzy = true }
+        let c = tok_counts[ti]
+        if c > 0 && c < best_cnt {
+            best_cnt = c
+            driver_ti = ti
+        }
+    }
+
+    // Scale candidate budgets inversely with token count so total work stays O(1) even on adversarial 6-token queries.
+    let n_tok = tokens.len()
+    let driver_cap: u64 = if any_fuzzy {
+        std.num.max(36, 180 / n_tok)
+    } else {
+        std.num.max(80, 480 / n_tok)
+    }
+    if best_cnt < 999_999_999 {
+        let driver_words = tok_words[driver_ti]
+        let scored_and: u64 = 0
+        for wi in 0..driver_words.len() {
+            let w = driver_words[wi]
+            let p = POST_OFF[w].to_u64()
+            let pe = POST_OFF[w + 1].to_u64()
+            while p < pe && scored_and < driver_cap {
+                let cidx = POSTINGS[p].to_u64()
+                p += 1
+                if common_only && !char_is_common(cidx) { continue }
+                if !any_fuzzy && (combined_mask & ~CHAR_MASK[cidx]) != 0u32 { continue }
+                if !seen.insert(cidx) { continue }
+                let sc = score_candidate(cidx, q_low, tokens, tok_fuzzy_used, true, favorites, recents)
+                if sc > 0 { topk_push(mut hits, limit, cidx, sc) }
+                scored_and += 1
+            }
+            if scored_and >= driver_cap { break }
+        }
+    }
+
+    // Block-scoped matches when one token names a Unicode block (`box drawing`, `greek lambda`).
+    if hits.len() < limit && (!any_fuzzy || n_tok <= 2) {
+        let max_block_evals = std.num.max(24, 120 / n_tok)
+        let block_evals: u64 = 0
+        for ti in 0..n_tok {
+            if block_evals >= max_block_evals { break }
+            let tok = tokens[ti]
+            let mblocks = find_matching_blocks(q_low, tok.start, tok.len)
+            for bi in mblocks {
+                if block_evals >= max_block_evals { break }
+                let br = BLOCK_RANGE[bi]
+                let b_start = (br >> 16).to_u64()
+                let b_cnt = (br & 0xffff).to_u64()
+                let pull = std.num.min(b_cnt, max_block_evals - block_evals)
+                for k in 0..pull {
+                    let cidx = b_start + k
+                    if common_only && !char_is_common(cidx) { continue }
+                    if !seen.insert(cidx) { continue }
+                    let sc = score_candidate(cidx, q_low, tokens, tok_fuzzy_used, true, favorites, recents)
+                    if sc > 0 { topk_push(mut hits, limit, cidx, sc) }
+                    block_evals += 1
+                    if block_evals >= max_block_evals { break }
+                }
+            }
+        }
+    }
+
+    // Graceful partial-match fallback if strict AND returned nothing (uses exact/prefix token scoring to keep fuel bounded).
+    if hits.is_empty() {
+        let seen_part = SeenSet.new()
+        let no_fz: Vec<bool> = Vec.filled<bool>(n_tok, false)
+        let max_part = std.num.max(24, 96 / n_tok)
+        let checked: u64 = 0
+        for ti in 0..n_tok {
+            let words = tok_words[ti]
+            for wi in 0..std.num.min(words.len(), 2) {
+                let w = words[wi]
+                let p = POST_OFF[w].to_u64()
+                let pe = POST_OFF[w + 1].to_u64()
+                let take = std.num.min(pe - p, 24)
+                for k in 0..take {
+                    let cidx = POSTINGS[p + k].to_u64()
+                    if common_only && !char_is_common(cidx) { continue }
+                    if !seen_part.insert(cidx) { continue }
+                    let sc = score_candidate(cidx, q_low, tokens, no_fz, false, favorites, recents)
+                    if sc > 0 { topk_push(mut hits, limit, cidx, sc) }
+                    checked += 1
+                    if checked >= max_part { break }
+                }
+                if checked >= max_part { break }
+            }
+            if checked >= max_part { break }
+        }
+    }
+
+    hits
+}

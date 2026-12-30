@@ -1,0 +1,28 @@
+schema = 2
+abi = 1
+slug = "unicode-symbols"
+title = "Unicode Symbols"
+version = "0.1.0"
+icon = "character.cursor.ibeam"
+tint = "accent"
+wasm = "plugin.wasm"
+
+[budget]
+memory_mb = 16
+
+[capabilities]
+clipboard = "write"
+store = true
+notify = true
+
+[[commands]]
+name = "search"
+title = "Search Unicode Symbols"
+mode = "view"
+keywords = ["unicode", "symbol", "symbols", "char", "character", "glyph", "utf", "arrow", "math"]
+
+[[commands]]
+name = "inline"
+title = "Inline Unicode Search"
+mode = "inline"
+keywords = ["unicode", "symbol", "char"]

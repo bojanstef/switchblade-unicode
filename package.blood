@@ -1,0 +1,6 @@
+/// High-performance Unicode 17.0 fuzzy search plugin for Switchblade.
+Package {
+    name: "unicode_symbols"
+    caps: []
+    deps: [Dep { name: "plugin" }]
+}

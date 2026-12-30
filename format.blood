@@ -1,0 +1,369 @@
+/// Packed metadata accessors, formatting helpers, and split-pane detail builders.
+namespace unicode_symbols
+
+priv const HEX_UPPER: str = "0123456789ABCDEF"
+
+@budget(max_heap_allocs: 0)
+pub fn char_cp(idx: u64) -> u32 {
+    (CHAR_META[idx] & 0x1f_ffff).to_u32()
+}
+
+@budget(max_heap_allocs: 0)
+pub fn char_text_off(idx: u64) -> u64 {
+    (CHAR_META[idx] >> 21) & 0x3f_ffff
+}
+
+@budget(max_heap_allocs: 0)
+pub fn char_name_len(idx: u64) -> u64 {
+    (CHAR_META[idx] >> 43) & 0xff
+}
+
+@budget(max_heap_allocs: 0)
+pub fn char_extra_len(idx: u64) -> u64 {
+    (CHAR_META[idx] >> 51) & 0xff
+}
+
+@budget(max_heap_allocs: 0)
+pub fn char_is_common(idx: u64) -> bool {
+    ((CHAR_META[idx] >> 59) & 1) != 0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn char_is_popular(idx: u64) -> bool {
+    ((CHAR_META[idx] >> 60) & 1) != 0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn char_has_html(idx: u64) -> bool {
+    ((CHAR_META[idx] >> 61) & 1) != 0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn char_is_invisible(idx: u64) -> bool {
+    ((CHAR_META[idx] >> 62) & 1) != 0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn char_mirror_idx(idx: u64) -> Option<u64> {
+    let raw = (CHAR_AUX[idx] & 0x1_ffff).to_u64()
+    if raw == 0 { .None } else { .Some(raw - 1) }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn char_block_idx(idx: u64) -> u64 {
+    ((CHAR_AUX[idx] >> 17) & 0x1ff).to_u64()
+}
+
+@budget(max_heap_allocs: 0)
+pub fn char_ver_idx(idx: u64) -> u64 {
+    ((CHAR_AUX[idx] >> 26) & 0x3f).to_u64()
+}
+
+/// O(log N) binary search over `CHAR_META` (strictly sorted by code point).
+@budget(max_heap_allocs: 0)
+pub fn find_char_by_cp(cp: u32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = CHAR_COUNT
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        let cur = char_cp(mid)
+        if cp < cur { hi = mid }
+        else if cp > cur { lo = mid + 1 }
+        else { return .Some(mid) }
+    }
+    .None
+}
+
+priv fn finish_bytes(buf: std.bytes.Bytes) -> str {
+    std.bytes.to_str(buf.view_of()) ?? ""
+}
+
+/// Actual UTF-8 character string for copying / pasting.
+pub fn char_glyph(idx: u64) -> str {
+    std.text.from_scalar(char_cp(idx))
+}
+
+/// Safe visible display glyph for UI titles & headings (invisible/stripped scalars get a badge).
+pub fn char_display_glyph(idx: u64) -> str {
+    let cp = char_cp(idx)
+    if !char_is_invisible(idx) {
+        return std.text.from_scalar(cp)
+    }
+    if cp == 0x0009 { return "⇥" }
+    if cp == 0x0020 { return "␣" }
+    if cp == 0x00a0 { return "⍽" }
+    if cp == 0x00ad { return "SHY" }
+    if cp == 0x200b { return "ZWSP" }
+    if cp == 0x200c { return "ZWNJ" }
+    if cp == 0x200d { return "ZWJ" }
+    if cp == 0x200e { return "LRM" }
+    if cp == 0x200f { return "RLM" }
+    if cp == 0xfeff { return "BOM" }
+    "⬚"
+}
+
+/// Convert a lowercase ASCII slice of `TEXT_BLOB` to clean Title Case in one allocation.
+pub fn title_case_text(off: u64, len: u64) -> str {
+    let buf = std.bytes.Bytes.with_capacity(len)
+    let cap_next = true
+    for i in 0..len {
+        let b = TEXT_BLOB.byte(off + i)
+        if cap_next && b >= 'a' && b <= 'z' {
+            buf.push_byte(b - 32)
+            cap_next = false
+        } else {
+            buf.push_byte(b)
+            cap_next = b == ' ' || b == '-'
+        }
+    }
+    finish_bytes(buf)
+}
+
+pub fn char_title_name(idx: u64) -> str {
+    title_case_text(char_text_off(idx), char_name_len(idx))
+}
+
+pub fn char_upper_name(idx: u64) -> str {
+    let off = char_text_off(idx)
+    let len = char_name_len(idx)
+    let buf = std.bytes.Bytes.with_capacity(len)
+    for i in 0..len {
+        let b = TEXT_BLOB.byte(off + i)
+        if b >= 'a' && b <= 'z' { buf.push_byte(b - 32) } else { buf.push_byte(b) }
+    }
+    finish_bytes(buf)
+}
+
+/// Official Unicode 1.0 old name (Title-Cased), or `""` when none exists.
+pub fn char_old_name(idx: u64) -> str {
+    let ex_len = char_extra_len(idx)
+    if ex_len == 0 { return "" }
+    let start = char_text_off(idx) + char_name_len(idx)
+    let old_len: u64 = 0
+    while old_len < ex_len && TEXT_BLOB.byte(start + old_len) != '|' {
+        old_len += 1
+    }
+    if old_len == 0 { return "" }
+    title_case_text(start, old_len)
+}
+
+/// Curated & dataset search aliases for `idx`.
+pub fn char_aliases(idx: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let ex_len = char_extra_len(idx)
+    if ex_len == 0 { return out }
+    let start = char_text_off(idx) + char_name_len(idx)
+    let end = start + ex_len
+    let i = start
+    while i < end && TEXT_BLOB.byte(i) != '|' { i += 1 }
+    if i >= end { return out }
+    i += 1
+    let tok_start = i
+    while i <= end {
+        if i == end || TEXT_BLOB.byte(i) == '|' {
+            if i > tok_start {
+                out.push(TEXT_BLOB[tok_start..i].clone())
+            }
+            tok_start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn block_name(bi: u64) -> str {
+    if bi >= BLOCK_COUNT { return "" }
+    let s = BLOCK_OFF[bi].to_u64()
+    let e = BLOCK_OFF[bi + 1].to_u64()
+    BLOCK_BLOB[s..e].clone()
+}
+
+pub fn version_name(vi: u64) -> str {
+    if vi >= VER_COUNT { return "1.1" }
+    let s = VER_OFF[vi].to_u64()
+    let e = VER_OFF[vi + 1].to_u64()
+    VER_BLOB[s..e].clone()
+}
+
+/// Push uppercase hex for `val` with at least `min_digits` characters.
+priv fn push_hex(mut buf: std.bytes.Bytes, val: u32, min_digits: u64) {
+    let digits: u64 = 1
+    let tmp = val >> 4
+    while tmp > 0 {
+        digits += 1
+        tmp = tmp >> 4
+    }
+    let width = if digits < min_digits { min_digits } else { digits }
+    let shift: u64 = (width - 1) * 4
+    for _ in 0..width {
+        let nib = ((val >> shift.to_u32()) & 0x0f).to_u64()
+        buf.push_byte(HEX_UPPER.byte(nib))
+        if shift >= 4 { shift -= 4 }
+    }
+}
+
+priv fn push_hex_byte(mut buf: std.bytes.Bytes, b: u8) {
+    buf.push_byte(HEX_UPPER.byte(((b >> 4) & 0x0f).to_u64()))
+    buf.push_byte(HEX_UPPER.byte((b & 0x0f).to_u64()))
+}
+
+pub fn format_hex_min4(cp: u32) -> str {
+    let buf = std.bytes.Bytes.with_capacity(6)
+    push_hex(mut buf, cp, 4)
+    finish_bytes(buf)
+}
+
+pub fn format_codepoint(cp: u32) -> str {
+    let buf = std.bytes.Bytes.with_capacity(8)
+    buf.push_str("U+")
+    push_hex(mut buf, cp, 4)
+    finish_bytes(buf)
+}
+
+pub fn format_utf8_hex(cp: u32) -> str {
+    let buf = std.bytes.Bytes.with_capacity(11)
+    if cp < 0x80 {
+        push_hex_byte(mut buf, cp.to_u8())
+    } else if cp < 0x800 {
+        push_hex_byte(mut buf, (0xc0 | (cp >> 6)).to_u8())
+        buf.push_byte(' ')
+        push_hex_byte(mut buf, (0x80 | (cp & 0x3f)).to_u8())
+    } else if cp < 0x10000 {
+        push_hex_byte(mut buf, (0xe0 | (cp >> 12)).to_u8())
+        buf.push_byte(' ')
+        push_hex_byte(mut buf, (0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        buf.push_byte(' ')
+        push_hex_byte(mut buf, (0x80 | (cp & 0x3f)).to_u8())
+    } else {
+        push_hex_byte(mut buf, (0xf0 | (cp >> 18)).to_u8())
+        buf.push_byte(' ')
+        push_hex_byte(mut buf, (0x80 | ((cp >> 12) & 0x3f)).to_u8())
+        buf.push_byte(' ')
+        push_hex_byte(mut buf, (0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        buf.push_byte(' ')
+        push_hex_byte(mut buf, (0x80 | (cp & 0x3f)).to_u8())
+    }
+    finish_bytes(buf)
+}
+
+pub fn format_utf16_escape(cp: u32) -> str {
+    let buf = std.bytes.Bytes.with_capacity(12)
+    if cp <= 0xffff {
+        buf.push_str("\\u")
+        push_hex(mut buf, cp, 4)
+    } else {
+        let adj = cp - 0x10000
+        let hi = 0xd800 + (adj >> 10)
+        let lo = 0xdc00 + (adj & 0x3ff)
+        buf.push_str("\\u")
+        push_hex(mut buf, hi, 4)
+        buf.push_str("\\u")
+        push_hex(mut buf, lo, 4)
+    }
+    finish_bytes(buf)
+}
+
+pub fn format_css_escape(cp: u32) -> str {
+    let buf = std.bytes.Bytes.with_capacity(8)
+    buf.push_byte('\\')
+    push_hex(mut buf, cp, 4)
+    finish_bytes(buf)
+}
+
+/// O(log N) binary search in `HTML_BY_CP`. Returns `&name;` or `""`.
+pub fn lookup_html_entity(idx: u64) -> str {
+    if !char_has_html(idx) { return "" }
+    let cp = char_cp(idx)
+    let lo: u64 = 0
+    let hi: u64 = HTML_CP_COUNT
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        let packed = HTML_BY_CP[mid]
+        let cur = (packed >> 32).to_u32()
+        if cp < cur { hi = mid }
+        else if cp > cur { lo = mid + 1 }
+        else {
+            let off = (packed >> 12) & 0xf_ffff
+            let ln = packed & 0xfff
+            let buf = std.bytes.Bytes.with_capacity(ln + 2)
+            buf.push_byte('&')
+            buf.push_str(HTML_BLOB[off..off + ln])
+            buf.push_byte(';')
+            return finish_bytes(buf)
+        }
+    }
+    ""
+}
+
+pub fn format_html_primary(idx: u64) -> str {
+    let named = lookup_html_entity(idx)
+    if !named.is_empty() { return named }
+    "&#${char_cp(idx)};"
+}
+
+/// Valid Switchblade SF Symbol + tint for each Unicode block category.
+pub fn block_icon_and_tint(bi: u64) -> (str, str) {
+    let cat: u8 = if bi < BLOCK_COUNT { BLOCK_CAT[bi] } else { 0 }
+    if cat == 1 { return ("arrow.right", "blue") }
+    if cat == 2 { return ("equal", "purple") }
+    if cat == 3 { return ("number", "green") }
+    if cat == 4 { return ("text.quote", "amber") }
+    if cat == 5 { return ("command", "teal") }
+    if cat == 6 { return ("square.grid.2x2", "accent") }
+    if cat == 7 { return ("number.square", "teal") }
+    if cat == 8 { return ("face.smiling", "amber") }
+    if cat == 9 { return ("star", "amber") }
+    ("textformat", "accent")
+}
+
+/// Split-pane Markdown body showing the canonical Unicode name (and legacy Unicode 1.0 name when present).
+pub fn build_detail_md(idx: u64) -> str {
+    let upper = char_upper_name(idx)
+    let old = char_old_name(idx)
+    let invisible_note = if char_is_invisible(idx) {
+        "\n\n*Non-printing character — pasting/copying emits the exact scalar.*"
+    } else {
+        ""
+    }
+    if old.is_empty() {
+        "`$upper`$invisible_note"
+    } else {
+        "`$upper` · Unicode 1.0: *$old*$invisible_note"
+    }
+}
+
+/// Typed Switchblade metadata rows for the split detail pane (sized to fit cleanly above the fold).
+pub fn build_metadata(idx: u64, is_fav: bool) -> Vec<plugin.MetaRow> {
+    let cp = char_cp(idx)
+    let bi = char_block_idx(idx)
+    let vi = char_ver_idx(idx)
+    let named_html = lookup_html_entity(idx)
+    let html_display = if named_html.is_empty() {
+        "&#$cp; · &#x${format_hex_min4(cp)};"
+    } else {
+        "$named_html · &#$cp;"
+    }
+    let rows: Vec<plugin.MetaRow> = [
+        plugin.meta("Code Point", "${format_codepoint(cp)} ($cp)", icon: "number"),
+        plugin.meta("Block", "${block_name(bi)} · v${version_name(vi)}", icon: "square.grid.2x2"),
+        plugin.meta_sep(),
+        plugin.meta("HTML", html_display, icon: "chevron.left.forwardslash.chevron.right"),
+        plugin.meta("UTF-8", format_utf8_hex(cp)),
+        plugin.meta("UTF-16", format_utf16_escape(cp)),
+        plugin.meta("CSS", format_css_escape(cp)),
+    ]
+    if char_mirror_idx(idx) is .Some(midx) {
+        let mdisp = char_display_glyph(midx)
+        let mcp = format_codepoint(char_cp(midx))
+        rows.push(plugin.meta("Mirrored", "$mdisp ($mcp)", icon: "arrow.left.arrow.right"))
+    }
+    let aliases = char_aliases(idx)
+    if !aliases.is_empty() {
+        rows.push(plugin.meta_sep())
+        rows.push(plugin.meta_tags("Aliases", aliases))
+    }
+    if is_fav {
+        rows.push(plugin.meta("Status", "Pinned Favorite", icon: "pin.fill"))
+    }
+    rows
+}

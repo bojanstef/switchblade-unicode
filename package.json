@@ -1,0 +1,11 @@
+{
+  "name": "switchblade-unicode-symbols",
+  "private": true,
+  "scripts": {
+    "build": "./scripts/build.sh",
+    "test:tear": "./scripts/test-tear.sh"
+  },
+  "devDependencies": {
+    "@anomaly/tear": "^0.4.0"
+  }
+}

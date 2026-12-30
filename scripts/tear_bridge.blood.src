@@ -1,0 +1,416 @@
+/// Warm JSON-lines bridge hosting a real Switchblade `plugin.host.PluginInstance` (`bwasm`)
+/// under strict production fuel/memory limits for deterministic `tear` model-based testing.
+namespace tear_bridge
+
+priv const MAX_LINE_BYTES: u64 = 65_536
+priv const MAX_JSON_DEPTH: u64 = 16
+
+priv struct LineReader {
+    buf: std.bytes.Bytes
+    pos: u64 = 0
+}
+
+priv fn find_nl(bs: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i < bs.len() {
+        if bs[i] == '\n' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn read_line(mut r: LineReader) -> Option<str> needs { std.sys.Stdio } {
+    let scan = r.pos
+    while true {
+        let n = r.buf.len()
+        if find_nl(r.buf.view_of(), scan) is .Some(nl) {
+            let start = r.pos
+            r.pos = nl + 1
+            let end = if nl > start && r.buf.view_of()[nl - 1] == '\r' { nl - 1 } else { nl }
+            let line = std.text.from_utf8_lossy(r.buf.view_of()[start..end])
+            if r.pos >= r.buf.len() {
+                r.buf.clear()
+                r.pos = 0
+            } else if r.pos > 8192 {
+                let rest = std.bytes.Bytes.with_capacity(r.buf.len() - r.pos)
+                rest.push_bytes(r.buf.view_of()[r.pos..r.buf.len()])
+                r.buf = rest
+                r.pos = 0
+            }
+            return .Some(line)
+        }
+        scan = n
+        let got = try { std.sys.Stdio.read_in(mut r.buf)? } catch {
+            std.sys.IoError { .. } => 0
+        }
+        if got == 0 {
+            let end = r.buf.len()
+            if r.pos >= end { return .None }
+            let line = std.text.from_utf8_lossy(r.buf.view_of()[r.pos..end])
+            r.buf.clear()
+            r.pos = 0
+            return .Some(line)
+        }
+        if r.buf.len() - r.pos > MAX_LINE_BYTES {
+            r.buf.clear()
+            r.pos = 0
+            return .Some("")
+        }
+    }
+    .None
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' { out.push_str("\\\"") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else if b < 0x20 {
+            let hex = "0123456789abcdef"
+            out.push_str("\\u00")
+            out.push_byte(hex.byte(((b >> 4) & 0x0f).to_u64()))
+            out.push_byte(hex.byte((b & 0x0f).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte('"')
+}
+
+priv fn json_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    (try v.get(key)).ok()
+}
+
+priv fn json_str_or(v: std.json.Value, key: str, fallback: str) -> str {
+    match json_get(v, key) {
+        .Some(std.json.Value.Str { value }) => value.clone(),
+        _ => fallback.clone(),
+    }
+}
+
+priv fn json_bool_or(v: std.json.Value, key: str, fallback: bool) -> bool {
+    match json_get(v, key) {
+        .Some(std.json.Value.Bool { value }) => value,
+        _ => fallback,
+    }
+}
+
+priv fn json_i64_or(v: std.json.Value, key: str, fallback: i64) -> i64 {
+    match json_get(v, key) {
+        .Some(std.json.Value.Number { value }) => (try std.text.parse_i64(value.text)).ok() ?? fallback,
+        .Some(std.json.Value.Str { value }) => (try std.text.parse_i64(value)).ok() ?? fallback,
+        _ => fallback,
+    }
+}
+
+priv fn kv_str(kv: plugin.host.PluginKv, key: str) -> str {
+    match kv.get(key) {
+        .Some(raw) => std.text.from_utf8_lossy(raw.view_of()),
+        .None => "",
+    }
+}
+
+priv fn encode_effects(mut out: std.bytes.Bytes, effects: Vec<plugin.host.Effect>) {
+    out.push_byte('[')
+    let first = true
+    for eff in effects {
+        if !first { out.push_byte(',') }
+        first = false
+        match eff {
+            .ClipPaste { clip, hide, .. } => {
+                out.push_str("{\"kind\":\"paste\",\"text\":")
+                push_json_str(mut out, clip.text)
+                out.push_str(",\"hide\":")
+                out.push_str(if hide { "true}" } else { "false}" })
+            }
+            .ClipWrite { clip, .. } => {
+                out.push_str("{\"kind\":\"copy\",\"text\":")
+                push_json_str(mut out, clip.text)
+                out.push_byte('}')
+            }
+            .Toast { message } => {
+                out.push_str("{\"kind\":\"toast\",\"message\":")
+                push_json_str(mut out, message)
+                out.push_byte('}')
+            }
+            .StoreDirty => out.push_str("{\"kind\":\"store_dirty\"}"),
+            .ClosePanel => out.push_str("{\"kind\":\"close_panel\"}"),
+            _ => out.push_str("{\"kind\":\"other\"}"),
+        }
+    }
+    out.push_byte(']')
+}
+
+priv fn encode_list_item(mut out: std.bytes.Bytes, it: plugin.ListItem) {
+    out.push_str("{\"id\":")
+    push_json_str(mut out, it.id)
+    out.push_str(",\"title\":")
+    push_json_str(mut out, it.title)
+    out.push_str(",\"subtitle\":")
+    push_json_str(mut out, it.subtitle)
+    out.push_str(",\"accessory\":")
+    push_json_str(mut out, it.accessory)
+    out.push_str(",\"has_detail\":")
+    out.push_str(if !it.detail_md.is_empty() { "true" } else { "false" })
+    out.push_str(",\"meta_count\":${it.metadata.len()},\"action_ids\":[")
+    for ai in 0..it.actions.len() {
+        if ai > 0 { out.push_byte(',') }
+        push_json_str(mut out, it.actions[ai].id)
+    }
+    out.push_str("]}")
+}
+
+priv fn encode_view(mut out: std.bytes.Bytes, view: plugin.View) {
+    match view {
+        .List(lv) => {
+            out.push_str("{\"kind\":\"list\",\"error\":")
+            push_json_str(mut out, lv.error)
+            out.push_str(",\"show_detail\":")
+            out.push_str(if lv.show_detail { "true" } else { "false" })
+            out.push_str(",\"view_actions\":[")
+            for ai in 0..lv.actions.len() {
+                if ai > 0 { out.push_byte(',') }
+                push_json_str(mut out, lv.actions[ai].id)
+            }
+            out.push_str("],\"sections\":[")
+            for si in 0..lv.sections.len() {
+                if si > 0 { out.push_byte(',') }
+                let sec = lv.sections[si]
+                out.push_str("{\"title\":")
+                push_json_str(mut out, sec.title)
+                out.push_str(",\"items\":[")
+                for ii in 0..sec.items.len() {
+                    if ii > 0 { out.push_byte(',') }
+                    encode_list_item(mut out, sec.items[ii])
+                }
+                out.push_str("]}")
+            }
+            out.push_str("]}")
+        }
+        .Inline(iv) => {
+            out.push_str("{\"kind\":\"inline\",\"error\":\"\",\"show_detail\":false,\"view_actions\":[],\"sections\":[{\"title\":\"Inline\",\"items\":[")
+            for ii in 0..iv.items.len() {
+                if ii > 0 { out.push_byte(',') }
+                encode_list_item(mut out, iv.items[ii])
+            }
+            out.push_str("]}]}")
+        }
+        _ => out.push_str("{\"kind\":\"none\",\"error\":\"\",\"show_detail\":false,\"view_actions\":[],\"sections\":[]}"),
+    }
+}
+
+priv fn encode_kv(mut out: std.bytes.Bytes, kv: plugin.host.PluginKv) {
+    out.push_str("{\"recents\":")
+    push_json_str(mut out, kv_str(kv, "recents_v1"))
+    out.push_str(",\"favorites\":")
+    push_json_str(mut out, kv_str(kv, "favorites_v1"))
+    out.push_str(",\"common_only\":")
+    push_json_str(mut out, kv_str(kv, "common_only_v1"))
+    out.push_byte('}')
+}
+
+priv fn write_reply(out: std.bytes.Bytes) needs { std.sys.Stdio } {
+    let s = std.bytes.to_str(out.view_of()) ?? "{}"
+    let _ = try std.sys.Stdio.write_out("$s\n")
+}
+
+priv fn write_trap_reply(reason: str, effects: Vec<plugin.host.Effect>, kv: plugin.host.PluginKv) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"ok\":false,\"trapped\":true,\"trap_reason\":")
+    push_json_str(mut out, reason)
+    out.push_str(",\"effects\":")
+    encode_effects(mut out, effects)
+    out.push_str(",\"view\":null,\"kv\":")
+    encode_kv(mut out, kv)
+    out.push_byte('}')
+    write_reply(out)
+}
+
+priv fn write_ok_reply(view: plugin.View, effects: Vec<plugin.host.Effect>, kv: plugin.host.PluginKv) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str("{\"ok\":true,\"trapped\":false,\"trap_reason\":\"\",\"effects\":")
+    encode_effects(mut out, effects)
+    out.push_str(",\"view\":")
+    encode_view(mut out, view)
+    out.push_str(",\"kv\":")
+    encode_kv(mut out, kv)
+    out.push_byte('}')
+    write_reply(out)
+}
+
+priv fn write_err_reply(msg: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"ok\":false,\"trapped\":false,\"trap_reason\":")
+    push_json_str(mut out, msg)
+    out.push_str(",\"effects\":[],\"view\":null,\"kv\":{\"recents\":\"\",\"favorites\":\"\",\"common_only\":\"\"}}")
+    write_reply(out)
+}
+
+priv fn run_server() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    let wasm_path = if args.len() > 0 { args[0].clone() } else { "plugin.wasm" }
+    let wasm_bytes = match try std.sys.Fs.read(wasm_path) {
+        .Ok(b) => b,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("tear_bridge: failed to read $wasm_path")
+            return 1
+        }
+    }
+
+    let cfg = plugin.host.Config {}
+    let grants = plugin.Grants {
+        clipboard: .Write,
+        store: true,
+        notify: true,
+        memory_mb: 16,
+    }
+
+    let inst_opt: Option<plugin.host.PluginInstance> = .None
+    let saved_kv = plugin.host.PluginKv.new()
+    let reader = LineReader { buf: std.bytes.Bytes.with_capacity(4096), pos: 0 }
+
+    while read_line(mut reader) is .Some(line) {
+        let trimmed = std.text.trim(line)
+        if trimmed.is_empty() { continue }
+        let req = match try std.json.decode_value_bytes(std.bytes.of_str(trimmed), MAX_JSON_DEPTH) {
+            .Ok(v) => v,
+            .Err(_) => {
+                write_err_reply("invalid json request")
+                continue
+            }
+        }
+        let op = json_str_or(req, "op", "")
+        let now_ms = json_i64_or(req, "now_ms", 1_767_225_600_000)
+        let mono_ms: u64 = if now_ms > 0 { now_ms.to_u64() } else { 1000 }
+        let turn = plugin.host.TurnInput { now_ms, mono_ms }
+
+        if op == "close" {
+            let prev = std.mem.replace(mut inst_opt, Option<plugin.host.PluginInstance>.None)
+            if prev is .Some(p) {
+                saved_kv = p.kv_snapshot()
+                p.close()
+            }
+            let _ = try std.sys.Stdio.write_out("{\"ok\":true}\n")
+            continue
+        }
+
+        if op == "open" {
+            let prev = std.mem.replace(mut inst_opt, Option<plugin.host.PluginInstance>.None)
+            if prev is .Some(p) {
+                saved_kv = p.kv_snapshot()
+                p.close()
+            }
+            let reset_kv = json_bool_or(req, "reset_kv", true)
+            if reset_kv {
+                saved_kv = plugin.host.PluginKv.new()
+            }
+            let mode = json_str_or(req, "mode", "view")
+            let arg = json_str_or(req, "arg", "")
+            let trigger: plugin.Trigger = if mode == "inline" {
+                .Inline { name: "inline" }
+            } else {
+                .Command { name: "search", arg }
+            }
+            let init_ctx = plugin.InitContext {
+                trigger,
+                plugin: plugin.Info { slug: "unicode-symbols", version: "0.1.0" },
+                now_ms,
+                mono_ms,
+            }
+            let spawn_res = provide { plugin.host.Entropy.Deterministic } {
+                plugin.host.PluginInstance.spawn(
+                    wasm_bytes.view_of(),
+                    grants.clone(),
+                    cfg,
+                    saved_kv.clone(),
+                    plugin.host.PluginKv.new(),
+                    init_ctx,
+                    turn,
+                )
+            }
+            match spawn_res {
+                .Ok((inst, init_out)) => {
+                    saved_kv = inst.kv_snapshot()
+                    match inst.render_view(plugin.SLOT_MAIN, now_ms) {
+                        .Ok(view) => {
+                            let snap_kv = inst.kv_snapshot()
+                            inst_opt = .Some(move inst)
+                            write_ok_reply(view, init_out.effects, snap_kv)
+                        }
+                        .Err(trap) => {
+                            let snap_kv = inst.kv_snapshot()
+                            inst.close()
+                            write_trap_reply("view: ${trap.reason}", init_out.effects, snap_kv)
+                        }
+                    }
+                }
+                .Err(trap) => write_trap_reply("spawn: ${trap.reason}", [], saved_kv.clone()),
+            }
+            continue
+        }
+
+        let taken = std.mem.replace(mut inst_opt, Option<plugin.host.PluginInstance>.None)
+        let .Some(inst) = taken else {
+            write_err_reply("no open plugin instance")
+            continue
+        }
+
+        let ev_opt: Option<plugin.Event> = if op == "query" {
+            .Some(.Query { text: json_str_or(req, "text", ""), composing: json_bool_or(req, "composing", false) })
+        } else if op == "select" {
+            .Some(.Select { id: json_str_or(req, "id", "") })
+        } else if op == "action" {
+            .Some(.Action { id: json_str_or(req, "id", ""), item_id: json_str_or(req, "item_id", "") })
+        } else if op == "refresh" {
+            .Some(.Refresh { reason: .User })
+        } else {
+            .None
+        }
+
+        let .Some(ev) = ev_opt else {
+            inst_opt = .Some(move inst)
+            write_err_reply("unknown op: $op")
+            continue
+        }
+
+        let ev_res = provide { plugin.host.Entropy.Deterministic } {
+            inst.send_event(ev, turn)
+        }
+        match ev_res {
+            .Ok(outcome) => {
+                saved_kv = inst.kv_snapshot()
+                match inst.render_view(plugin.SLOT_MAIN, now_ms) {
+                    .Ok(view) => {
+                        let snap_kv = inst.kv_snapshot()
+                        inst_opt = .Some(move inst)
+                        write_ok_reply(view, outcome.effects, snap_kv)
+                    }
+                    .Err(trap) => {
+                        let snap_kv = inst.kv_snapshot()
+                        inst.close()
+                        write_trap_reply("view: ${trap.reason}", outcome.effects, snap_kv)
+                    }
+                }
+            }
+            .Err(trap) => {
+                let snap_kv = inst.kv_snapshot()
+                inst.close()
+                write_trap_reply("event: ${trap.reason}", [], snap_kv)
+            }
+        }
+    }
+
+    let rem = std.mem.replace(mut inst_opt, Option<plugin.host.PluginInstance>.None)
+    if rem is .Some(p) { p.close() }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { run_server() }
+}

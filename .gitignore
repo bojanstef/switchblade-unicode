@@ -1,0 +1,7 @@
+node_modules/
+.build/
+.tear-failures/
+.tear/
+bun.lock
+plugin.wasm
+.DS_Store
