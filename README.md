@@ -1,71 +1,75 @@
 # Unicode Symbols for Switchblade
 
-High-performance, 100% offline **Unicode 17.0** fuzzy search plugin written in **Blood** for [Switchblade](https://github.com/anomalyco/switchblade) (`schema = 2`, `plugin_abi = 1`). One `plugin.wasm` runs on macOS, Linux, and Windows.
+Offline Unicode 17.0 fuzzy search plugin written in Blood for [Switchblade](https://github.com/anomalyco/switchblade) (`schema = 2`, `plugin_abi = 1`). One `plugin.wasm` runs on macOS, Linux, and Windows.
 
 ## Install
 
-Install directly from the latest GitHub Release (requires Switchblade **0.1.19+** for keyboard shortcuts and section headers):
+Install from the latest GitHub release. Requires Switchblade 0.1.19 or newer for plugin keyboard shortcuts and section headers.
 
 ```sh
 switchblade ext install github:bojanstef/switchblade-unicode
 ```
 
-On macOS, if `switchblade` is not on your `PATH`:
+On macOS, if `switchblade` is not on your `PATH`, run the app binary directly:
 
 ```sh
 /Applications/Switchblade.app/Contents/MacOS/switchblade ext install github:bojanstef/switchblade-unicode
 ```
 
-## Features
+## What it does
 
-- **All 40,510 Unicode 17.0 characters** across 346 blocks, with a 5,811-character Common priority ranking and a `⌘D` scope toggle between All Unicode 17 and Common.
-- **Zero-startup-parsing static index**: 2.34 MiB of packed `.rodata` tables (18,244-word sorted inverted index, 163,804 pre-ranked postings, 32-bit character presence masks, 2,004 HTML entities) compiled directly into `plugin.wasm`.
-- **Sub-millisecond average search** inside Switchblade's fuel-metered `bwasm` interpreter (~0.9 ms avg query, ~0.04 ms direct lookups).
-- **Rich query support**:
-  - **Names & prefixes**: `arrow`, `right arrow`, `lambda`, `emdash`, `bitcoin`, `superscript 2`
-  - **Typos, transpositions & abbreviations**: `arow`, `arorw`, `infinty`, `chekc`, `lmbda`, `rght arw`, `dblarr`, `heoglyph`
-  - **Compound words without spaces**: `rightarrow`, `leftarrow`, `checkmark`, `leftrightarrow`
-  - **Code points**: `U+2192`, `0x2318`, `\u03bb`, `2192`, `&#8594;`
-  - **HTML entities**: `&rarr;`, `&mdash;`, `rarr`
-  - **Literal characters**: paste `→`, `⌘`, `λ` to inspect its code point, UTF-8/UTF-16/CSS/HTML escapes, and block
-  - **Operator shorthands**: `->`, `<-`, `<->`, `=>`, `<=>`, `!=`, `<=`, `>=`, `~=`, `+-`, `---`, `...`, `(c)`, `(r)`, `(tm)`
-  - **Unicode blocks**: `braille`, `box drawing`, `chess`, `currency`, `greek`
-- **Split Detail Pane**: displays the symbol, official & Unicode 1.0 names, code point, decimal, block, Unicode version, HTML entity, UTF-8 hex, UTF-16 escape (including surrogate pairs), CSS escape, mirrored counterpart, and aliases.
-- **Inline Root Search**: type `u <query>`, `uni <query>`, `sym <query>`, `U+<hex>`, or `&<entity>;` directly in Switchblade Root search.
-- **Persistent Favorites & Recents**: pinned favorites (`⌘P`) and recently used symbols persisted via `plugin.Store` and boosted in ranking.
+The plugin indexes all 40,510 Unicode 17.0 characters across 346 blocks, with a 5,811-character Common subset prioritized by default. Press `⌘D` to switch between All Unicode 17 and Common.
 
-## Keyboard Shortcuts
+All lookup tables (2.34 MiB: 18,244 sorted words, 163,804 pre-ranked postings, 32-bit character masks, and 2,004 HTML entities) compile into `.rodata` inside `plugin.wasm`, so startup requires no parsing. Queries run inside Switchblade's fuel-metered `bwasm` interpreter at roughly 0.9 ms on average, and direct lookups take around 0.04 ms.
+
+Supported queries:
+
+- Names and prefixes: `arrow`, `right arrow`, `lambda`, `emdash`, `bitcoin`, `superscript 2`
+- Typos, transpositions, and abbreviations: `arow`, `arorw`, `infinty`, `chekc`, `lmbda`, `rght arw`, `dblarr`, `heoglyph`
+- Compound words without spaces: `rightarrow`, `leftarrow`, `checkmark`, `leftrightarrow`
+- Code points: `U+2192`, `0x2318`, `\u03bb`, `2192`, `&#8594;`
+- HTML entities: `&rarr;`, `&mdash;`, `rarr`
+- Literal characters: paste `→`, `⌘`, or `λ` to inspect its code point, escapes, and block
+- Operator shorthands: `->`, `<-`, `<->`, `=>`, `<=>`, `!=`, `<=`, `>=`, `~=`, `+-`, `---`, `...`, `(c)`, `(r)`, `(tm)`
+- Unicode blocks: `braille`, `box drawing`, `chess`, `currency`, `greek`
+
+The split detail pane shows the symbol, official and Unicode 1.0 names, code point, decimal value, block, Unicode version, HTML entity, UTF-8 hex, UTF-16 escape (including surrogate pairs), CSS escape, mirrored counterpart, and aliases.
+
+You can also search inline from Switchblade Root by typing `u <query>`, `uni <query>`, `sym <query>`, `U+<hex>`, or `&<entity>;`. Pinned favorites (`⌘P`) and recently used characters save to `plugin.Store` and rank higher in future searches.
+
+## Keyboard shortcuts
 
 | Shortcut | Action |
 | --- | --- |
 | `↵` | Paste character into frontmost app |
 | `⌘C` | Copy character to clipboard |
 | `⇧⌘C` | Copy code point (`U+2192`) |
-| `⇧⌘H` | Copy HTML entity (`&rarr;` / `&#8594;`) |
+| `⇧⌘H` | Copy HTML entity (`&rarr;` or `&#8594;`) |
 | `⇧⌘U` | Copy UTF-16 escape (`\u2192`) |
-| `⌘P` | Pin / unpin favorite |
-| `⌘D` | Toggle scope: All Unicode 17 (40,510) vs Common (5,811) |
-| `⌘K` | All actions (CSS escape, UTF-8 hex, official name, clear recents) |
+| `⌘P` | Pin or unpin favorite |
+| `⌘D` | Toggle scope between All Unicode 17 (40,510) and Common (5,811) |
+| `⌘K` | Open all actions (CSS escape, UTF-8 hex, official name, clear recents) |
 
 ## Permissions
 
-- `clipboard = "write"` — copy and paste characters and escapes
-- `store = true` — persist favorites, recently used symbols, and scope toggle
-- `notify = true` — confirmation toasts
-- **No network access, no shell access, no secrets.**
+The manifest requests three permissions, with no network or shell access:
 
-## Build & Test from Source
+- `clipboard = "write"`: copy and paste characters and escapes
+- `store = true`: save favorites, recently used characters, and the active scope toggle
+- `notify = true`: show confirmation toasts
 
-Building requires `wasm-ld` (auto-detected from `PATH` or Rust's `rustup` toolchain) and a checkout of [`anomalyco/switchblade`](https://github.com/anomalyco/switchblade) with its pinned Blood toolchain (`./scripts/install-toolchain.sh`). Set `SWITCHBLADE_REPO` if the checkout is not at `../switchblade`.
+## Build and test from source
+
+Building requires `wasm-ld` (detected automatically from `PATH` or Rust's `rustup` toolchain) and a local checkout of [anomalyco/switchblade](https://github.com/anomalyco/switchblade) with its pinned Blood toolchain (`./scripts/install-toolchain.sh`). If that checkout is not at `../switchblade`, set `SWITCHBLADE_REPO`.
 
 ```sh
 # Build plugin.wasm from the checked-in Blood sources (including data.blood)
 ./scripts/build.sh
 
-# Validate & install locally
+# Validate and install locally
 switchblade ext install . --yes
 
-# Run deterministic model-based tests with tear (drives real bwasm + plugin.host)
+# Run deterministic model-based tests with tear (drives bwasm + plugin.host)
 bun install
 ./scripts/test-tear.sh --runs 200
 
